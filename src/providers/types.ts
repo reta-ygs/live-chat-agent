@@ -1,0 +1,29 @@
+import type { VoiceProvider } from '../config.js';
+
+export type AudioSampleRate = 16000 | 24000;
+
+export interface RealtimeProviderOptions {
+  apiKey: string;
+  model: string;
+  voice: string;
+  systemInstruction: string;
+  allowInterruption: boolean;
+  silenceDurationMs: number;
+  prefixPaddingMs: number;
+  onAudio: (pcm24kMono: Buffer) => void;
+  onInterrupted: () => void;
+  onClose?: (reason: string) => void;
+  onError?: (error: unknown) => void;
+}
+
+export interface RealtimeProvider {
+  readonly provider: VoiceProvider;
+  readonly inputSampleRate: AudioSampleRate;
+  readonly supportsVideoFrames: boolean;
+  connect(): Promise<void>;
+  sendAudioPcm(pcmMono: Buffer): void;
+  sendVideoFrame?(jpegBuffer: Buffer): void;
+  sendText(text: string): void;
+  close(): void;
+  isOpen(): boolean;
+}
