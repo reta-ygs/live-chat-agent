@@ -93,6 +93,26 @@ export function createApp(config: AppConfig, sessions: SessionManager): Hono {
     }
   });
 
+  app.post('/api/session/click', async (c) => {
+    try {
+      const body = await c.req.json<{ x: number; y: number }>();
+      await sessions.clickAt(Number(body.x), Number(body.y));
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post('/api/session/key', async (c) => {
+    try {
+      const body = await c.req.json<{ key: string }>();
+      await sessions.pressKey(String(body.key ?? ''));
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
   app.get('/api/session/screenshot', async (c) => {
     try {
       const jpeg = await sessions.captureScreenshot();
@@ -195,7 +215,14 @@ const INDEX_HTML = `<!doctype html>
       <input id="sayText" type="text" placeholder="例: 今の議論を3行で要約して" style="flex:1; margin:0;" />
       <button id="sayBtn">送信</button>
     </div>
-    <img id="preview" alt="meeting preview" />
+    <img id="preview" alt="meeting preview" style="cursor:crosshair;" title="クリックするとブラウザ上の該当位置をクリックします" />
+    <div id="moveControls" class="actions" style="margin-top:10px; display:none;">
+      <button class="secondary" data-key="ArrowUp">↑</button>
+      <button class="secondary" data-key="ArrowDown">↓</button>
+      <button class="secondary" data-key="ArrowLeft">←</button>
+      <button class="secondary" data-key="ArrowRight">→</button>
+      <span style="color:var(--muted); font-size:0.82rem; align-self:center;">画像クリックで画面操作 / 矢印で移動</span>
+    </div>
   </div>
 
   <script>
@@ -300,10 +327,37 @@ const INDEX_HTML = `<!doctype html>
       renderStatus(await res.json());
     });
 
-    $('shotBtn').addEventListener('click', () => {
+    function refreshShot() {
       const img = $('preview');
       img.src = '/api/session/screenshot?t=' + Date.now();
       img.style.display = 'block';
+      $('moveControls').style.display = 'flex';
+    }
+
+    $('shotBtn').addEventListener('click', refreshShot);
+
+    $('preview').addEventListener('click', async (e) => {
+      const img = $('preview');
+      const rect = img.getBoundingClientRect();
+      const x = Math.round(((e.clientX - rect.left) / rect.width) * 1280);
+      const y = Math.round(((e.clientY - rect.top) / rect.height) * 720);
+      await fetch('/api/session/click', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ x, y }),
+      });
+      setTimeout(refreshShot, 700);
+    });
+
+    document.querySelectorAll('#moveControls button[data-key]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await fetch('/api/session/key', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: btn.dataset.key }),
+        });
+        setTimeout(refreshShot, 400);
+      });
     });
 
     $('sayBtn').addEventListener('click', async () => {

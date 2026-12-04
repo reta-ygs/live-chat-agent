@@ -10,6 +10,8 @@ export interface MeetingAdapter {
   readonly kind: MeetingAdapterKind;
   join(options: MeetingJoinOptions): Promise<void>;
   captureScreenshot(quality?: number): Promise<Buffer>;
+  clickAt?(x: number, y: number): Promise<void>;
+  pressKey?(key: string): Promise<void>;
   leave(): Promise<void>;
 }
 

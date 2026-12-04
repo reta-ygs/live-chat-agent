@@ -311,4 +311,18 @@ export class SessionManager {
     }
     return await this.current.adapter.captureScreenshot(70);
   }
+
+  async clickAt(x: number, y: number): Promise<void> {
+    if (!this.current?.adapter.clickAt) {
+      throw new Error('No active session supporting click.');
+    }
+    await this.current.adapter.clickAt(x, y);
+  }
+
+  async pressKey(key: string): Promise<void> {
+    if (!this.current?.adapter.pressKey) {
+      throw new Error('No active session supporting key input.');
+    }
+    await this.current.adapter.pressKey(key);
+  }
 }

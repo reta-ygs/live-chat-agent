@@ -39,7 +39,7 @@ export class GatherAdapter implements MeetingAdapter {
 
     this.context = await this.browser.newContext({
       viewport: { width: 1280, height: 720 },
-      permissions: ['microphone'],
+      permissions: ['microphone', 'camera'],
     });
     this.page = await this.context.newPage();
 
@@ -47,28 +47,42 @@ export class GatherAdapter implements MeetingAdapter {
     await this.page.goto(options.url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     await this.page.waitForTimeout(2_500);
 
-    // Best-effort guest onboarding / pre-join flow for Gather 1.0
-    await this.tryFillGuestName(this.page, options.botName);
-    await this.tryClickButton(this.page, ['Next step', 'Next', 'Continue', '次へ']);
-    await this.page.waitForTimeout(1_000);
+    // Step through Gather 1.0 guest onboarding (Request Permissions -> Name/Avatar -> AV Preview -> Join)
+    let joined = false;
+    for (let step = 0; step < 6; step++) {
+      if (await this.tryClickButton(this.page, ['Request Permissions', 'Allow', '許可'])) {
+        console.log('[Gather] Clicked Request Permissions');
+        await this.page.waitForTimeout(2_000);
+        continue;
+      }
 
-    // Some Gather 1.0 spaces ask for name after avatar selection
-    await this.tryFillGuestName(this.page, options.botName);
+      await this.tryFillGuestName(this.page, options.botName);
+      await this.tryDisableCamera(this.page);
 
-    // Ensure camera is off if a camera toggle is visible
-    await this.tryDisableCamera(this.page);
+      if (
+        await this.tryClickButton(this.page, [
+          'Join the Gathering',
+          'Join Gathering',
+          'Join',
+          '参加',
+        ])
+      ) {
+        console.log('[Gather] Clicked Join button');
+        joined = true;
+        break;
+      }
 
-    // Click Join button
-    const joined = await this.tryClickButton(this.page, [
-      'Join the Gathering',
-      'Join Gathering',
-      'Join',
-      '参加',
-    ]);
+      if (await this.tryClickButton(this.page, ['Next step', 'Next', 'Continue', 'Finish', '次へ'])) {
+        console.log('[Gather] Clicked Next/Continue');
+        await this.page.waitForTimeout(1_500);
+        continue;
+      }
+
+      await this.page.waitForTimeout(1_000);
+    }
+
     if (!joined) {
       console.warn('[Gather] Join button was not found automatically; check /api/session/screenshot');
-    } else {
-      console.log('[Gather] Clicked Join button');
     }
 
     await this.page.waitForTimeout(2_500);
@@ -142,6 +156,22 @@ export class GatherAdapter implements MeetingAdapter {
       throw new Error('Browser page is not active');
     }
     return await this.page.screenshot({ type: 'jpeg', quality });
+  }
+
+  async clickAt(x: number, y: number): Promise<void> {
+    if (!this.page || this.page.isClosed()) {
+      throw new Error('Browser page is not active');
+    }
+    await this.page.mouse.click(x, y);
+  }
+
+  async pressKey(key: string): Promise<void> {
+    if (!this.page || this.page.isClosed()) {
+      throw new Error('Browser page is not active');
+    }
+    await this.page.keyboard.down(key);
+    await this.page.waitForTimeout(180);
+    await this.page.keyboard.up(key);
   }
 
   async leave(): Promise<void> {
