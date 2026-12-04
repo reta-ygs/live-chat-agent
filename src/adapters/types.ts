@@ -26,9 +26,12 @@ export function detectAdapterKind(rawUrl: string): MeetingAdapterKind {
     throw new Error(`Unsupported URL protocol: "${parsed.protocol}"`);
   }
   const host = parsed.hostname.toLowerCase();
+  if (host === 'meet.google.com') {
+    return 'google-meet';
+  }
   if (host === 'gather.town' || host.endsWith('.gather.town')) {
     return 'gather';
   }
-  // Default to gather adapter for custom-domain Gather instances until other adapters are added
+  // Default to gather adapter for custom-domain Gather instances
   return 'gather';
 }

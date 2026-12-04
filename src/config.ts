@@ -3,7 +3,7 @@ import 'dotenv/config';
 export const PROVIDER_OPTIONS = ['gemini', 'openai'] as const;
 export type VoiceProvider = (typeof PROVIDER_OPTIONS)[number];
 
-export const ADAPTER_OPTIONS = ['gather'] as const;
+export const ADAPTER_OPTIONS = ['google-meet', 'gather'] as const;
 export type MeetingAdapterKind = (typeof ADAPTER_OPTIONS)[number];
 
 export const BOT_MODES = ['casual', 'facilitator', 'assistant'] as const;

@@ -166,8 +166,8 @@ const INDEX_HTML = `<!doctype html>
   <h1>live-chat-agent <span id="stateBadge" class="badge">idle</span></h1>
 
   <div class="card">
-    <label for="url">ミーティング URL（Gather 1.0 等）</label>
-    <input id="url" type="url" placeholder="https://app.gather.town/app/..." />
+    <label for="url">ミーティング URL（Google Meet / Gather 等）</label>
+    <input id="url" type="url" placeholder="https://meet.google.com/xxx-xxxx-xxx" />
 
     <div class="row">
       <div>
