@@ -1,0 +1,239 @@
+import {
+  AudioFrame,
+  AudioSource,
+  AudioStream,
+  LocalAudioTrack,
+  Room,
+  RoomEvent,
+  TrackKind,
+  TrackPublishOptions,
+  TrackSource,
+  VideoBufferType,
+  VideoStream,
+  type RemoteParticipant,
+  type RemoteTrack,
+  type RemoteTrackPublication,
+} from '@livekit/rtc-node';
+import jpeg from 'jpeg-js';
+import type { RealtimeProvider } from '../providers/types.js';
+
+const OUTPUT_SAMPLE_RATE = 24000;
+const OUTPUT_CHANNELS = 1;
+const FRAME_MS = 20;
+const SAMPLES_PER_FRAME = (OUTPUT_SAMPLE_RATE * FRAME_MS) / 1000; // 480 samples
+const BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2; // 960 bytes (int16)
+
+export interface LiveKitAgentSessionOptions {
+  livekitUrl: string;
+  token: string;
+  provider: RealtimeProvider;
+  enableScreenVision: boolean;
+  screenVisionIntervalMs: number;
+  onDisconnected?: (reason: string) => void;
+}
+
+export class LiveKitAgentSession {
+  private readonly options: LiveKitAgentSessionOptions;
+  private readonly room = new Room();
+  private readonly audioSource = new AudioSource(OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS);
+  private readonly pcmQueue: Buffer[] = [];
+
+  private pendingChunk: Buffer = Buffer.alloc(0);
+  private playbackTimer: NodeJS.Timeout | null = null;
+  private muted = false;
+  private screenVisionEnabled: boolean;
+  private closed = false;
+  private lastVisionFrameAt = 0;
+
+  constructor(options: LiveKitAgentSessionOptions) {
+    this.options = options;
+    this.screenVisionEnabled = options.enableScreenVision && options.provider.supportsVideoFrames;
+  }
+
+  async start(): Promise<void> {
+    this.closed = false;
+
+    this.room.on(
+      RoomEvent.TrackSubscribed,
+      (
+        track: RemoteTrack,
+        publication: RemoteTrackPublication,
+        participant: RemoteParticipant,
+      ) => {
+        if (track.kind === TrackKind.KIND_AUDIO) {
+          console.log(`[LiveKit] Subscribed audio from ${participant.identity}`);
+          void this.pumpAudioTrack(track);
+        } else if (track.kind === TrackKind.KIND_VIDEO) {
+          const isScreen = publication.source === TrackSource.SOURCE_SCREENSHARE;
+          console.log(
+            `[LiveKit] Subscribed video (${isScreen ? 'screenshare' : 'camera'}) from ${participant.identity}`,
+          );
+          if (isScreen) {
+            void this.pumpVideoTrack(track);
+          }
+        }
+      },
+    );
+
+    this.room.on(RoomEvent.Disconnected, (reason) => {
+      if (!this.closed) {
+        this.closed = true;
+        this.options.onDisconnected?.(String(reason ?? 'disconnected'));
+      }
+    });
+
+    await this.options.provider.connect();
+    await this.room.connect(this.options.livekitUrl, this.options.token, {
+      autoSubscribe: true,
+      dynacast: true,
+    });
+
+    const localTrack = LocalAudioTrack.createAudioTrack('ai-voice', this.audioSource);
+    const publishOptions = new TrackPublishOptions({
+      source: TrackSource.SOURCE_MICROPHONE,
+    });
+    await this.room.localParticipant?.publishTrack(localTrack, publishOptions);
+
+    this.startPlaybackLoop();
+    console.log(`[LiveKit] AI Agent joined room "${this.room.name}"`);
+  }
+
+  enqueuePcm24k(pcm24kMono: Buffer): void {
+    if (this.closed || this.muted || pcm24kMono.length === 0) return;
+    this.pcmQueue.push(pcm24kMono);
+  }
+
+  interruptPlayback(): void {
+    this.pcmQueue.length = 0;
+    this.pendingChunk = Buffer.alloc(0);
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (muted) {
+      this.interruptPlayback();
+    }
+  }
+
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  setScreenVision(enabled: boolean): void {
+    if (enabled && !this.options.provider.supportsVideoFrames) {
+      throw new Error(`Provider "${this.options.provider.provider}" does not support video frames.`);
+    }
+    this.screenVisionEnabled = enabled;
+  }
+
+  isScreenVisionEnabled(): boolean {
+    return this.screenVisionEnabled;
+  }
+
+  sendText(text: string): void {
+    this.options.provider.sendText(text);
+  }
+
+  private startPlaybackLoop(): void {
+    this.playbackTimer = setInterval(() => {
+      if (this.closed) return;
+
+      while (this.pendingChunk.length < BYTES_PER_FRAME && this.pcmQueue.length > 0) {
+        const next = this.pcmQueue.shift()!;
+        this.pendingChunk =
+          this.pendingChunk.length === 0 ? next : Buffer.concat([this.pendingChunk, next]);
+      }
+
+      if (this.pendingChunk.length < BYTES_PER_FRAME) {
+        return;
+      }
+
+      const slice = this.pendingChunk.subarray(0, BYTES_PER_FRAME);
+      this.pendingChunk = this.pendingChunk.subarray(BYTES_PER_FRAME);
+
+      const int16 = new Int16Array(SAMPLES_PER_FRAME);
+      for (let i = 0; i < SAMPLES_PER_FRAME; i++) {
+        int16[i] = slice.readInt16LE(i * 2);
+      }
+
+      const frame = new AudioFrame(int16, OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS, SAMPLES_PER_FRAME);
+      void this.audioSource.captureFrame(frame).catch(() => {});
+    }, FRAME_MS);
+  }
+
+  private async pumpAudioTrack(track: RemoteTrack): Promise<void> {
+    const stream = new AudioStream(track, {
+      sampleRate: this.options.provider.inputSampleRate,
+      numChannels: 1,
+    });
+    const reader = stream.getReader();
+    try {
+      while (!this.closed) {
+        const { value: frame, done } = await reader.read();
+        if (done) break;
+        if (!frame || frame.data.length === 0) continue;
+        const pcm = Buffer.from(
+          frame.data.buffer,
+          frame.data.byteOffset,
+          frame.data.byteLength,
+        );
+        this.options.provider.sendAudioPcm(pcm);
+      }
+    } catch (err) {
+      if (!this.closed) {
+        console.error('[LiveKit] AudioStream error:', err);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  private async pumpVideoTrack(track: RemoteTrack): Promise<void> {
+    const stream = new VideoStream(track);
+    const reader = stream.getReader();
+    try {
+      while (!this.closed) {
+        const { value: event, done } = await reader.read();
+        if (done) break;
+        if (!this.screenVisionEnabled || !event?.frame) continue;
+
+        const now = Date.now();
+        if (now - this.lastVisionFrameAt < this.options.screenVisionIntervalMs) {
+          continue;
+        }
+        this.lastVisionFrameAt = now;
+
+        const rgbaFrame =
+          event.frame.type === VideoBufferType.RGBA
+            ? event.frame
+            : event.frame.convert(VideoBufferType.RGBA);
+        const { width, height, data } = rgbaFrame;
+        const encoded = jpeg.encode({ data: Buffer.from(data), width, height }, 55);
+        this.options.provider.sendVideoFrame?.(Buffer.from(encoded.data));
+      }
+    } catch (err) {
+      if (!this.closed) {
+        console.error('[LiveKit] VideoStream error:', err);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+
+    if (this.playbackTimer) {
+      clearInterval(this.playbackTimer);
+      this.playbackTimer = null;
+    }
+    this.interruptPlayback();
+    this.options.provider.close();
+    try {
+      await this.room.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+}

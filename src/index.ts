@@ -1,26 +1,37 @@
 import { serve } from '@hono/node-server';
+import { dispose } from '@livekit/rtc-node';
 import { loadConfig } from './config.js';
-import { createApp } from './server.js';
-import { SessionManager } from './sessionManager.js';
+import { RoomManager } from './roomManager.js';
+import { createAdminApp, createPublicApp } from './server.js';
 
 const config = loadConfig();
-const sessions = new SessionManager(config);
-const app = createApp(config, sessions);
+const rooms = new RoomManager(config);
 
-const server = serve({
-  fetch: app.fetch,
-  port: config.port,
+const adminApp = createAdminApp(config, rooms);
+const publicApp = createPublicApp(rooms);
+
+const adminServer = serve({
+  fetch: adminApp.fetch,
+  port: config.adminPort,
   hostname: '0.0.0.0',
 });
 
+const publicServer = serve({
+  fetch: publicApp.fetch,
+  port: config.publicPort,
+  hostname: '127.0.0.1',
+});
+
 console.log(
-  `[live-chat-agent] Listening on http://0.0.0.0:${config.port} (defaultProvider=${config.defaultProvider})`,
+  `[live-chat-agent] Admin on http://0.0.0.0:${config.adminPort}, Public on http://127.0.0.1:${config.publicPort} (publicBaseUrl=${config.publicBaseUrl}, livekit=${rooms.isLiveKitConfigured()}, r2=${rooms.isRecordingConfigured()})`,
 );
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`[live-chat-agent] Received ${signal}, shutting down...`);
-  await sessions.stop();
-  server.close();
+  await rooms.stopAll();
+  adminServer.close();
+  publicServer.close();
+  await dispose().catch(() => {});
   process.exit(0);
 }
 

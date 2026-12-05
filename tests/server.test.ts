@@ -1,46 +1,74 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
-import { createApp } from '../src/server.js';
-import { SessionManager } from '../src/sessionManager.js';
+import { RoomManager } from '../src/roomManager.js';
+import { createAdminApp, createPublicApp } from '../src/server.js';
 
-describe('Hono server routes', () => {
-  const config = loadConfig({ GEMINI_API_KEY: 'test-gemini-key' });
-  const sessions = new SessionManager(config);
-  const app = createApp(config, sessions);
+describe('Admin & Public Hono servers', () => {
+  const config = loadConfig({
+    GEMINI_API_KEY: 'test-gemini-key',
+    LIVEKIT_URL: 'wss://example.livekit.cloud',
+    LIVEKIT_API_KEY: 'devkey',
+    LIVEKIT_API_SECRET: 'devsecret123456789012345678901234567890',
+  });
+  const rooms = new RoomManager(config);
+  const adminApp = createAdminApp(config, rooms);
+  const publicApp = createPublicApp(rooms);
 
-  it('returns healthy status on /healthz', async () => {
-    const res = await app.request('/healthz');
+  it('returns healthy status on admin /healthz', async () => {
+    const res = await adminApp.request('/healthz');
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, state: 'idle' });
+    expect(await res.json()).toEqual({
+      ok: true,
+      livekitConfigured: true,
+      recordingConfigured: false,
+      activeRooms: 0,
+    });
   });
 
-  it('exposes available providers on /api/config', async () => {
-    const res = await app.request('/api/config');
+  it('exposes config on admin /api/config', async () => {
+    const res = await adminApp.request('/api/config');
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { availableProviders: string[]; defaultProvider: string };
-    expect(body.defaultProvider).toBe('gemini');
+    const body = (await res.json()) as {
+      availableProviders: string[];
+      publicBaseUrl: string;
+      livekitConfigured: boolean;
+    };
     expect(body.availableProviders).toEqual(['gemini']);
+    expect(body.publicBaseUrl).toBe('https://ai-meet.reta.dev');
+    expect(body.livekitConfigured).toBe(true);
   });
 
-  it('returns idle session on /api/session', async () => {
-    const res = await app.request('/api/session');
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ active: false, state: 'idle' });
-  });
-
-  it('serves the control UI on /', async () => {
-    const res = await app.request('/');
-    expect(res.status).toBe(200);
-    const html = await res.text();
-    expect(html).toContain('live-chat-agent');
-  });
-
-  it('rejects empty URL on POST /api/session', async () => {
-    const res = await app.request('/api/session', {
+  it('creates a room without auto-joining agent and issues anonymous token on public app', async () => {
+    const createRes = await adminApp.request('/api/rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: '' }),
+      body: JSON.stringify({ title: 'テスト会議', autoJoinAgent: false }),
     });
-    expect(res.status).toBe(400);
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { id: string; joinUrl: string };
+    expect(created.joinUrl).toBe(`https://ai-meet.reta.dev/r/${created.id}`);
+
+    const pageRes = await publicApp.request(`/r/${created.id}`);
+    expect(pageRes.status).toBe(200);
+    expect(await pageRes.text()).toContain('テスト会議');
+
+    const tokenRes = await publicApp.request(`/api/public/rooms/${created.id}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'たろう' }),
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokenBody = (await tokenRes.json()) as { token: string; livekitUrl: string };
+    expect(tokenBody.token.split('.').length).toBe(3);
+    expect(tokenBody.livekitUrl).toBe('wss://example.livekit.cloud');
+
+    // Public app must NOT expose admin API
+    const adminLeak = await publicApp.request('/api/rooms');
+    expect(adminLeak.status).toBe(404);
+  });
+
+  it('returns 404 for unknown room on public app', async () => {
+    const res = await publicApp.request('/r/nonexistent');
+    expect(res.status).toBe(404);
   });
 });

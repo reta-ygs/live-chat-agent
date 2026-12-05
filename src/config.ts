@@ -3,11 +3,11 @@ import 'dotenv/config';
 export const PROVIDER_OPTIONS = ['gemini', 'openai'] as const;
 export type VoiceProvider = (typeof PROVIDER_OPTIONS)[number];
 
-export const ADAPTER_OPTIONS = ['google-meet', 'gather'] as const;
-export type MeetingAdapterKind = (typeof ADAPTER_OPTIONS)[number];
-
 export const BOT_MODES = ['casual', 'facilitator', 'assistant'] as const;
 export type BotMode = (typeof BOT_MODES)[number];
+
+export const RECORDING_FORMATS = ['mp4', 'ogg'] as const;
+export type RecordingFormat = (typeof RECORDING_FORMATS)[number];
 
 export const GEMINI_VOICE_OPTIONS = [
   'Aoede',
@@ -87,8 +87,21 @@ export function buildSystemInstruction(mode: BotMode, customPrompt?: string): st
   return `${base}\n\n追加指示・今回のテーマ:\n${customPrompt.trim()}`;
 }
 
+export interface R2RecordingConfig {
+  accountId: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  prefix: string;
+}
+
 export interface AppConfig {
-  port: number;
+  adminPort: number;
+  publicPort: number;
+  publicBaseUrl: string;
+  livekitUrl: string;
+  livekitApiKey: string;
+  livekitApiSecret: string;
   defaultProvider: VoiceProvider;
   geminiApiKey?: string;
   geminiModel: string;
@@ -101,7 +114,7 @@ export interface AppConfig {
   prefixPaddingMs: number;
   screenVisionIntervalMs: number;
   defaultBotName: string;
-  maxSessionMinutes: number;
+  r2?: R2RecordingConfig;
 }
 
 export function isVoiceProvider(value: string | undefined | null): value is VoiceProvider {
@@ -112,8 +125,8 @@ export function isBotMode(value: string | undefined | null): value is BotMode {
   return value !== undefined && value !== null && (BOT_MODES as readonly string[]).includes(value);
 }
 
-export function isMeetingAdapterKind(value: string | undefined | null): value is MeetingAdapterKind {
-  return value !== undefined && value !== null && (ADAPTER_OPTIONS as readonly string[]).includes(value);
+export function isRecordingFormat(value: string | undefined | null): value is RecordingFormat {
+  return value !== undefined && value !== null && (RECORDING_FORMATS as readonly string[]).includes(value);
 }
 
 export function getVoiceOptionsForProvider(provider: VoiceProvider): readonly VoiceName[] {
@@ -155,12 +168,14 @@ function parseIntEnv(value: string | undefined, defaultValue: number, min: numbe
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const livekitUrl = env.LIVEKIT_URL?.trim() || '';
+  const livekitApiKey = env.LIVEKIT_API_KEY?.trim() || '';
+  const livekitApiSecret = env.LIVEKIT_API_SECRET?.trim() || '';
+
   const geminiApiKey = env.GEMINI_API_KEY?.trim() || undefined;
   const openaiApiKey = env.OPENAI_API_KEY?.trim() || undefined;
   if (!geminiApiKey && !openaiApiKey) {
-    throw new Error(
-      'At least one of GEMINI_API_KEY or OPENAI_API_KEY is required.',
-    );
+    throw new Error('At least one of GEMINI_API_KEY or OPENAI_API_KEY is required.');
   }
 
   const rawDefaultProvider = env.DEFAULT_PROVIDER?.trim().toLowerCase();
@@ -196,8 +211,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ? (rawOpenaiVoice as OpenAIVoice)
     : 'marin';
 
+  const r2AccountId = env.R2_ACCOUNT_ID?.trim();
+  const r2Bucket = env.R2_BUCKET?.trim();
+  const r2AccessKeyId = env.R2_ACCESS_KEY_ID?.trim();
+  const r2SecretAccessKey = env.R2_SECRET_ACCESS_KEY?.trim();
+  const r2 =
+    r2AccountId && r2Bucket && r2AccessKeyId && r2SecretAccessKey
+      ? {
+          accountId: r2AccountId,
+          bucket: r2Bucket,
+          accessKeyId: r2AccessKeyId,
+          secretAccessKey: r2SecretAccessKey,
+          prefix: (env.R2_PREFIX?.trim() || 'recordings').replace(/^\/+|\/+$/g, ''),
+        }
+      : undefined;
+
   return {
-    port: parseIntEnv(env.PORT, 8080, 1),
+    adminPort: parseIntEnv(env.ADMIN_PORT ?? env.PORT, 8080, 1),
+    publicPort: parseIntEnv(env.PUBLIC_PORT, 8081, 1),
+    publicBaseUrl: (env.PUBLIC_BASE_URL?.trim() || 'https://ai-meet.reta.dev').replace(/\/+$/, ''),
+    livekitUrl,
+    livekitApiKey,
+    livekitApiSecret,
     defaultProvider,
     geminiApiKey,
     geminiModel: env.GEMINI_MODEL?.trim() || 'gemini-4-live',
@@ -210,6 +245,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     prefixPaddingMs: parseIntEnv(env.PREFIX_PADDING_MS, 250, 0),
     screenVisionIntervalMs: parseIntEnv(env.SCREEN_VISION_INTERVAL_MS, 1500, 500),
     defaultBotName: env.DEFAULT_BOT_NAME?.trim() || 'AI Agent',
-    maxSessionMinutes: parseIntEnv(env.MAX_SESSION_MINUTES, 120, 1),
+    r2,
   };
 }

@@ -6,19 +6,32 @@ describe('loadConfig', () => {
     expect(() => loadConfig({})).toThrow(/GEMINI_API_KEY or OPENAI_API_KEY/);
   });
 
-  it('defaults to gemini when GEMINI_API_KEY is set', () => {
+  it('defaults to gemini and sets admin/public ports', () => {
     const cfg = loadConfig({ GEMINI_API_KEY: 'test-key' });
     expect(cfg.defaultProvider).toBe('gemini');
     expect(cfg.geminiModel).toBe('gemini-4-live');
     expect(cfg.defaultGeminiVoice).toBe('Aoede');
-    expect(cfg.port).toBe(8080);
+    expect(cfg.adminPort).toBe(8080);
+    expect(cfg.publicPort).toBe(8081);
+    expect(cfg.publicBaseUrl).toBe('https://ai-meet.reta.dev');
+    expect(cfg.r2).toBeUndefined();
   });
 
-  it('falls back to openai when only OPENAI_API_KEY is set', () => {
-    const cfg = loadConfig({ OPENAI_API_KEY: 'sk-test' });
-    expect(cfg.defaultProvider).toBe('openai');
-    expect(cfg.openaiModel).toBe('gpt-realtime');
-    expect(cfg.defaultOpenaiVoice).toBe('marin');
+  it('parses optional R2 recording config when all keys are set', () => {
+    const cfg = loadConfig({
+      GEMINI_API_KEY: 'test-key',
+      R2_ACCOUNT_ID: 'acc123',
+      R2_BUCKET: 'my-bucket',
+      R2_ACCESS_KEY_ID: 'key123',
+      R2_SECRET_ACCESS_KEY: 'sec123',
+    });
+    expect(cfg.r2).toEqual({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'key123',
+      secretAccessKey: 'sec123',
+      prefix: 'recordings',
+    });
   });
 
   it('resolves valid voices and falls back to default on invalid voice', () => {

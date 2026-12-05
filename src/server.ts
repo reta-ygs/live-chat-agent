@@ -1,18 +1,24 @@
 import { Hono } from 'hono';
 import {
-  ADAPTER_OPTIONS,
   BOT_MODES,
   GEMINI_VOICE_OPTIONS,
   MODE_PRESETS,
   OPENAI_VOICE_OPTIONS,
   type AppConfig,
 } from './config.js';
-import type { SessionManager, StartSessionRequest } from './sessionManager.js';
+import type { CreateRoomRequest, RoomManager } from './roomManager.js';
 
-export function createApp(config: AppConfig, sessions: SessionManager): Hono {
+export function createAdminApp(config: AppConfig, rooms: RoomManager): Hono {
   const app = new Hono();
 
-  app.get('/healthz', (c) => c.json({ ok: true, state: sessions.getStatus().state }));
+  app.get('/healthz', (c) =>
+    c.json({
+      ok: true,
+      livekitConfigured: rooms.isLiveKitConfigured(),
+      recordingConfigured: rooms.isRecordingConfigured(),
+      activeRooms: rooms.listRooms().length,
+    }),
+  );
 
   app.get('/api/config', (c) => {
     const availableProviders = [
@@ -20,10 +26,12 @@ export function createApp(config: AppConfig, sessions: SessionManager): Hono {
       ...(config.openaiApiKey ? (['openai'] as const) : []),
     ];
     return c.json({
+      publicBaseUrl: config.publicBaseUrl,
+      livekitConfigured: rooms.isLiveKitConfigured(),
+      recordingConfigured: rooms.isRecordingConfigured(),
       defaultProvider: config.defaultProvider,
       defaultBotName: config.defaultBotName,
       availableProviders,
-      adapters: ADAPTER_OPTIONS,
       modes: BOT_MODES.map((id) => ({
         id,
         label: MODE_PRESETS[id].label,
@@ -40,135 +48,197 @@ export function createApp(config: AppConfig, sessions: SessionManager): Hono {
     });
   });
 
-  app.get('/api/session', (c) => c.json(sessions.getStatus()));
+  app.get('/api/rooms', (c) => c.json({ rooms: rooms.listRooms() }));
 
-  app.post('/api/session', async (c) => {
-    let body: StartSessionRequest;
+  app.post('/api/rooms', async (c) => {
+    let body: CreateRoomRequest;
     try {
-      body = await c.req.json<StartSessionRequest>();
+      body = await c.req.json<CreateRoomRequest>();
     } catch {
-      return c.json({ error: 'Invalid JSON body' }, 400);
+      body = {};
     }
-
     try {
-      const status = await sessions.start(body);
-      return c.json(status, 201);
+      const created = await rooms.createRoom(body);
+      return c.json(created, 201);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const code = message.includes('already active') ? 409 : 400;
-      return c.json({ error: message }, code);
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
 
-  app.delete('/api/session', async (c) => {
-    const status = await sessions.stop();
-    return c.json(status);
+  app.delete('/api/rooms/:id', async (c) => {
+    await rooms.deleteRoom(c.req.param('id'));
+    return c.json({ ok: true });
   });
 
-  app.post('/api/session/mute', async (c) => {
+  app.post('/api/rooms/:id/agent/join', async (c) => {
+    try {
+      return c.json(await rooms.joinAgent(c.req.param('id')));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post('/api/rooms/:id/agent/leave', async (c) => {
+    try {
+      return c.json(await rooms.leaveAgent(c.req.param('id')));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post('/api/rooms/:id/agent/mute', async (c) => {
     try {
       const body = await c.req.json<{ muted: boolean }>();
-      return c.json(sessions.setMuted(Boolean(body.muted)));
+      return c.json(rooms.setMuted(c.req.param('id'), Boolean(body.muted)));
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
 
-  app.post('/api/session/vision', async (c) => {
+  app.post('/api/rooms/:id/agent/vision', async (c) => {
     try {
       const body = await c.req.json<{ enabled: boolean }>();
-      return c.json(sessions.setScreenVision(Boolean(body.enabled)));
+      return c.json(rooms.setScreenVision(c.req.param('id'), Boolean(body.enabled)));
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
 
-  app.post('/api/session/say', async (c) => {
+  app.post('/api/rooms/:id/agent/say', async (c) => {
     try {
       const body = await c.req.json<{ text: string }>();
-      sessions.sendText(body.text ?? '');
+      rooms.sendText(c.req.param('id'), body.text ?? '');
       return c.json({ ok: true });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
 
-  app.post('/api/session/click', async (c) => {
+  app.post('/api/rooms/:id/recording/start', async (c) => {
     try {
-      const body = await c.req.json<{ x: number; y: number }>();
-      await sessions.clickAt(Number(body.x), Number(body.y));
-      return c.json({ ok: true });
+      const body: { format?: string } = await c.req.json<{ format?: string }>().catch(() => ({}));
+      return c.json(await rooms.startRecording(c.req.param('id'), body.format));
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
 
-  app.post('/api/session/key', async (c) => {
+  app.post('/api/rooms/:id/recording/stop', async (c) => {
     try {
-      const body = await c.req.json<{ key: string }>();
-      await sessions.pressKey(String(body.key ?? ''));
-      return c.json({ ok: true });
+      return c.json(await rooms.stopRecording(c.req.param('id')));
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
 
-  app.get('/api/session/screenshot', async (c) => {
-    try {
-      const jpeg = await sessions.captureScreenshot();
-      return new Response(new Uint8Array(jpeg), {
-        status: 200,
-        headers: {
-          'Content-Type': 'image/jpeg',
-          'Cache-Control': 'no-store',
-        },
-      });
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 404);
-    }
-  });
-
-  app.get('/', (c) => c.html(INDEX_HTML));
+  app.get('/', (c) => c.html(ADMIN_HTML));
 
   return app;
 }
 
-const INDEX_HTML = `<!doctype html>
+export function createPublicApp(rooms: RoomManager): Hono {
+  const app = new Hono();
+
+  app.get('/healthz', (c) => c.json({ ok: true }));
+
+  app.get('/api/public/rooms/:id', (c) => {
+    const info = rooms.getPublicRoomInfo(c.req.param('id'));
+    if (!info) return c.json({ error: 'Room not found' }, 404);
+    return c.json(info);
+  });
+
+  app.post('/api/public/rooms/:id/token', async (c) => {
+    const id = c.req.param('id');
+    const body: { name?: string } = await c.req.json<{ name?: string }>().catch(() => ({}));
+    try {
+      const result = await rooms.issueParticipantToken(id, body.name ?? 'Guest');
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return c.json({ error: message }, message.includes('not found') ? 404 : 400);
+    }
+  });
+
+  app.get('/r/:id', (c) => {
+    const info = rooms.getPublicRoomInfo(c.req.param('id'));
+    if (!info) {
+      return c.html(NOT_FOUND_HTML, 404);
+    }
+    return c.html(PUBLIC_ROOM_HTML(info.id, info.title));
+  });
+
+  app.get('/', (c) =>
+    c.html(
+      '<!doctype html><html lang="ja"><meta charset="utf-8"><body style="background:#0f1117;color:#e6eaf2;font-family:system-ui;padding:40px"><h2>ai-meet</h2><p>招待された会議 URL（<code>/r/...</code>）からアクセスしてください。</p></body></html>',
+    ),
+  );
+
+  return app;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+const NOT_FOUND_HTML = `<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><title>Room not found</title></head>
+<body style="background:#0f1117;color:#e6eaf2;font-family:system-ui;padding:40px;text-align:center;">
+  <h2>会議室が見つかりません</h2>
+  <p style="color:#9aa4b8;">URL が誤っているか、会議がすでに終了しています。</p>
+</body></html>`;
+
+const ADMIN_HTML = `<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>live-chat-agent</title>
+  <title>live-chat-agent Admin</title>
   <style>
-    :root { color-scheme: dark; --bg: #0f1117; --card: #181c26; --border: #2a3142; --fg: #e6eaf2; --muted: #9aa4b8; --accent: #5b8cff; --danger: #e55353; --ok: #3fb950; }
+    :root { color-scheme: dark; --bg: #0f1117; --card: #181c26; --border: #2a3142; --fg: #e6eaf2; --muted: #9aa4b8; --accent: #5b8cff; --danger: #e55353; --ok: #3fb950; --warn: #d29922; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); padding: 24px; max-width: 820px; margin-inline: auto; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); padding: 24px; max-width: 920px; margin-inline: auto; }
     h1 { font-size: 1.4rem; margin: 0 0 16px; display: flex; align-items: center; gap: 10px; }
+    h2 { font-size: 1.05rem; margin: 0 0 12px; }
     .badge { font-size: 0.75rem; padding: 3px 8px; border-radius: 999px; background: var(--border); color: var(--muted); }
-    .badge.connected { background: rgba(63,185,80,0.2); color: var(--ok); }
-    .badge.joining { background: rgba(91,140,255,0.2); color: var(--accent); }
+    .badge.ok { background: rgba(63,185,80,0.2); color: var(--ok); }
+    .badge.rec { background: rgba(229,83,83,0.25); color: #ff8080; }
+    .badge.warn { background: rgba(210,153,34,0.2); color: var(--warn); }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
     label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; }
-    input, select, textarea { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 0.95rem; margin-bottom: 12px; }
+    input, select, textarea { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 0.94rem; margin-bottom: 12px; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
-    button { border: none; border-radius: 8px; padding: 9px 16px; font-size: 0.92rem; cursor: pointer; background: var(--accent); color: #fff; font-weight: 600; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button { border: none; border-radius: 8px; padding: 8px 14px; font-size: 0.88rem; cursor: pointer; background: var(--accent); color: #fff; font-weight: 600; }
     button.secondary { background: var(--border); color: var(--fg); }
     button.danger { background: var(--danger); }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .checkbox { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; color: var(--fg); font-size: 0.9rem; }
+    .checkbox { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 0.9rem; }
     .checkbox input { width: auto; margin: 0; }
-    .error { color: #ff8080; font-size: 0.88rem; margin-top: 8px; white-space: pre-wrap; }
-    img#preview { width: 100%; border-radius: 8px; border: 1px solid var(--border); margin-top: 12px; display: none; }
+    .url-box { display: flex; gap: 8px; align-items: center; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin: 10px 0; font-family: ui-monospace, monospace; font-size: 0.86rem; word-break: break-all; }
+    .url-box a { color: var(--accent); flex: 1; text-decoration: none; }
+    .error { color: #ff8080; font-size: 0.88rem; margin-top: 8px; }
+    .rec-list { margin-top: 10px; font-size: 0.82rem; color: var(--muted); }
   </style>
 </head>
 <body>
-  <h1>live-chat-agent <span id="stateBadge" class="badge">idle</span></h1>
+  <h1>live-chat-agent 管理画面 <span id="lkBadge" class="badge">checking...</span> <span id="r2Badge" class="badge">R2</span></h1>
 
   <div class="card">
-    <label for="url">ミーティング URL（Google Meet / Gather 等）</label>
-    <input id="url" type="url" placeholder="https://meet.google.com/xxx-xxxx-xxx" />
-
+    <h2>新しい会議室を作成</h2>
+    <div class="row">
+      <div>
+        <label for="title">会議タイトル（任意）</label>
+        <input id="title" type="text" placeholder="例: 設計ブレスト" />
+      </div>
+      <div>
+        <label for="botName">AI 表示名</label>
+        <input id="botName" type="text" />
+      </div>
+    </div>
     <div class="row">
       <div>
         <label for="provider">AI プロバイダ</label>
@@ -179,56 +249,22 @@ const INDEX_HTML = `<!doctype html>
         <select id="voice"></select>
       </div>
     </div>
-
-    <div class="row">
-      <div>
-        <label for="mode">モード</label>
-        <select id="mode"></select>
-      </div>
-      <div>
-        <label for="botName">表示名</label>
-        <input id="botName" type="text" />
-      </div>
-    </div>
-
-    <label for="customPrompt">追加プロンプト・今回のテーマ（任意）</label>
-    <textarea id="customPrompt" rows="2" placeholder="例: 設計レビューの壁打ち相手をしてください"></textarea>
-
+    <label for="mode">モード</label>
+    <select id="mode"></select>
+    <label for="customPrompt">追加プロンプト・テーマ（任意）</label>
+    <textarea id="customPrompt" rows="2" placeholder="例: 画面共有のアーキテクチャ図を見ながら議論してください"></textarea>
     <label class="checkbox">
-      <input id="screenVision" type="checkbox" />
-      画面共有の読み取りを有効にする（Gemini Live のみ・約 1.5 秒ごとに画面を送信）
+      <input id="screenVision" type="checkbox" checked />
+      画面共有の読み取りを有効にする（Gemini Live）
     </label>
-
-    <div class="actions">
-      <button id="joinBtn">参加する</button>
-      <button id="leaveBtn" class="danger" disabled>退出する</button>
-      <button id="muteBtn" class="secondary" disabled>ミュート</button>
-      <button id="visionBtn" class="secondary" disabled>画面読み取り ON/OFF</button>
-      <button id="shotBtn" class="secondary" disabled>スクリーンショット更新</button>
-    </div>
+    <button id="createBtn">会議室を作成して AI を参加させる</button>
     <div id="error" class="error"></div>
   </div>
 
-  <div class="card" id="controlCard" style="display:none;">
-    <label for="sayText">テキストで話しかける / 指示を送る</label>
-    <div class="actions">
-      <input id="sayText" type="text" placeholder="例: 今の議論を3行で要約して" style="flex:1; margin:0;" />
-      <button id="sayBtn">送信</button>
-    </div>
-    <img id="preview" alt="meeting preview" style="cursor:crosshair;" title="クリックするとブラウザ上の該当位置をクリックします" />
-    <div id="moveControls" class="actions" style="margin-top:10px; display:none;">
-      <button class="secondary" data-key="ArrowUp">↑</button>
-      <button class="secondary" data-key="ArrowDown">↓</button>
-      <button class="secondary" data-key="ArrowLeft">←</button>
-      <button class="secondary" data-key="ArrowRight">→</button>
-      <span style="color:var(--muted); font-size:0.82rem; align-self:center;">画像クリックで画面操作 / 矢印で移動</span>
-    </div>
-  </div>
+  <div id="roomsContainer"></div>
 
   <script>
     let cfg = null;
-    let current = { active: false, state: 'idle' };
-
     const $ = (id) => document.getElementById(id);
 
     function populateVoices() {
@@ -241,6 +277,10 @@ const INDEX_HTML = `<!doctype html>
     async function loadConfig() {
       const res = await fetch('/api/config');
       cfg = await res.json();
+      $('lkBadge').textContent = cfg.livekitConfigured ? 'LiveKit OK' : 'LiveKit 未設定';
+      $('lkBadge').className = 'badge ' + (cfg.livekitConfigured ? 'ok' : 'warn');
+      $('r2Badge').textContent = cfg.recordingConfigured ? 'R2 録画 OK' : 'R2 録画 未設定';
+      $('r2Badge').className = 'badge ' + (cfg.recordingConfigured ? 'ok' : 'warn');
       $('provider').innerHTML = cfg.availableProviders
         .map((p) => \`<option value="\${p}">\${p === 'gemini' ? 'Gemini Live' : 'OpenAI Realtime'}</option>\`)
         .join('');
@@ -252,127 +292,290 @@ const INDEX_HTML = `<!doctype html>
       populateVoices();
     }
 
-    function renderStatus(s) {
-      current = s;
-      const badge = $('stateBadge');
-      badge.textContent = s.state + (s.active ? \` (\${s.provider})\` : '');
-      badge.className = 'badge ' + s.state;
-      $('joinBtn').disabled = s.active || s.state !== 'idle';
-      $('leaveBtn').disabled = !s.active;
-      $('muteBtn').disabled = !s.active;
-      $('muteBtn').textContent = s.muted ? 'ミュート解除' : 'ミュート';
-      $('visionBtn').disabled = !s.active || !s.supportsScreenVision;
-      $('visionBtn').textContent = s.screenVisionEnabled ? '画面読み取り: ON' : '画面読み取り: OFF';
-      $('shotBtn').disabled = !s.active;
-      $('controlCard').style.display = s.active ? 'block' : 'none';
-      if (s.lastError) $('error').textContent = s.lastError;
+    async function api(path, method = 'POST', body) {
+      const res = await fetch(path, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Request failed');
+      return data;
     }
 
-    async function refreshStatus() {
-      const res = await fetch('/api/session');
-      renderStatus(await res.json());
+    async function refreshRooms() {
+      const { rooms } = await (await fetch('/api/rooms')).json();
+      const el = $('roomsContainer');
+      if (!rooms.length) {
+        el.innerHTML = '<div class="card" style="color:var(--muted);">稼働中の会議室はありません。</div>';
+        return;
+      }
+      el.innerHTML = rooms.map((r) => \`
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <strong>\${r.title}</strong>
+            <div class="actions">
+              <span class="badge \${r.agentConnected ? 'ok' : ''}">\${r.agentConnected ? 'AI 参加中 (' + r.provider + ')' : 'AI 待機'}</span>
+              \${r.activeRecording ? '<span class="badge rec">REC (' + r.activeRecording.format.toUpperCase() + ')</span>' : ''}
+            </div>
+          </div>
+          <div class="url-box">
+            <a href="\${r.joinUrl}" target="_blank" rel="noopener">\${r.joinUrl}</a>
+            <button class="secondary" onclick="navigator.clipboard.writeText('\${r.joinUrl}')">URL コピー</button>
+          </div>
+          <div class="actions">
+            \${r.agentConnected
+              ? \`<button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/leave')">AI 退出</button>
+                 <button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/mute', 'POST', {muted: \${!r.muted}})">\${r.muted ? 'ミュート解除' : 'ミュート'}</button>\`
+              : \`<button onclick="doAction('/api/rooms/\${r.id}/agent/join')">AI 再参加</button>\`}
+            \${r.activeRecording
+              ? \`<button class="danger" onclick="doAction('/api/rooms/\${r.id}/recording/stop')">録画/録音 停止</button>\`
+              : \`<button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'mp4'})">録画開始 (MP4)</button>
+                 <button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'ogg'})">録音開始 (OGG)</button>\`}
+            <button class="danger" onclick="doAction('/api/rooms/\${r.id}', 'DELETE')">会議室を終了</button>
+          </div>
+          \${r.agentConnected ? \`
+          <div class="actions" style="margin-top:10px;">
+            <input id="say-\${r.id}" type="text" placeholder="AI にテキストで指示（例: 今の議論を要約して）" style="flex:1; margin:0;" />
+            <button onclick="sendSay('\${r.id}')">送信</button>
+          </div>\` : ''}
+          \${r.recordings.length ? '<div class="rec-list">保存先: ' + r.recordings.map((rec) => \`<div>[\${rec.status}] \${rec.filepath}</div>\`).join('') + '</div>' : ''}
+          \${r.lastError ? '<div class="error">' + r.lastError + '</div>' : ''}
+        </div>
+      \`).join('');
     }
+
+    window.doAction = async (path, method = 'POST', body) => {
+      $('error').textContent = '';
+      try {
+        await api(path, method, body);
+        await refreshRooms();
+      } catch (e) {
+        $('error').textContent = e.message;
+      }
+    };
+
+    window.sendSay = async (id) => {
+      const input = $('say-' + id);
+      const text = input.value.trim();
+      if (!text) return;
+      await window.doAction('/api/rooms/' + id + '/agent/say', 'POST', { text });
+      input.value = '';
+    };
 
     $('provider').addEventListener('change', populateVoices);
+    $('createBtn').addEventListener('click', async () => {
+      $('error').textContent = '';
+      $('createBtn').disabled = true;
+      try {
+        await api('/api/rooms', 'POST', {
+          title: $('title').value,
+          botName: $('botName').value,
+          provider: $('provider').value,
+          voice: $('voice').value,
+          mode: $('mode').value,
+          customPrompt: $('customPrompt').value,
+          enableScreenVision: $('screenVision').checked,
+        });
+        $('title').value = '';
+        await refreshRooms();
+      } catch (e) {
+        $('error').textContent = e.message;
+      } finally {
+        $('createBtn').disabled = false;
+      }
+    });
+
+    loadConfig().then(refreshRooms);
+    setInterval(refreshRooms, 5000);
+  </script>
+</body>
+</html>`;
+
+function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
+  const safeTitle = escapeHtml(title);
+  const safeId = escapeHtml(roomId);
+  return `<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeTitle} - ai-meet</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0f1117; --card: #181c26; --border: #2a3142; --fg: #e6eaf2; --muted: #9aa4b8; --accent: #5b8cff; --danger: #e55353; --ok: #3fb950; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); min-height: 100vh; display: flex; flex-direction: column; }
+    header { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    main { flex: 1; padding: 20px; display: flex; flex-direction: column; gap: 16px; max-width: 1200px; width: 100%; margin: 0 auto; }
+    .join-card { max-width: 420px; margin: 60px auto; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 24px; width: 100%; }
+    input { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 1rem; margin: 10px 0 14px; }
+    button { border: none; border-radius: 8px; padding: 10px 16px; font-size: 0.94rem; cursor: pointer; background: var(--accent); color: #fff; font-weight: 600; }
+    button.secondary { background: var(--border); color: var(--fg); }
+    button.danger { background: var(--danger); }
+    button.active { background: var(--ok); color: #0b110d; }
+    #grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; flex: 1; }
+    .tile { background: var(--card); border: 2px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; justify-content: space-between; min-height: 180px; position: relative; overflow: hidden; }
+    .tile.speaking { border-color: var(--ok); }
+    .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; border-radius: 8px; }
+    .tile-name { font-size: 0.9rem; font-weight: 600; margin-top: 8px; }
+    #controls { display: none; justify-content: center; gap: 10px; flex-wrap: wrap; padding: 14px; border-top: 1px solid var(--border); background: var(--card); }
+    .error { color: #ff8080; font-size: 0.88rem; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>${safeTitle}</strong>
+    <span id="status" style="font-size:0.85rem; color:var(--muted);">未接続</span>
+  </header>
+
+  <main>
+    <div id="joinCard" class="join-card">
+      <h2 style="margin:0 0 8px;">会議に参加</h2>
+      <p style="margin:0; font-size:0.88rem; color:var(--muted);">アカウント不要で参加できます。</p>
+      <input id="nameInput" type="text" placeholder="表示名（例: ゲスト）" maxlength="48" />
+      <button id="joinBtn" style="width:100%;">参加する</button>
+      <div id="error" class="error"></div>
+    </div>
+
+    <div id="grid" style="display:none;"></div>
+    <div id="audioContainer" style="display:none;"></div>
+  </main>
+
+  <div id="controls">
+    <button id="micBtn" class="secondary">マイク: ON</button>
+    <button id="camBtn" class="secondary">カメラ: OFF</button>
+    <button id="screenBtn" class="secondary">画面共有</button>
+    <button id="leaveBtn" class="danger">退出</button>
+  </div>
+
+  <script type="module">
+    import { Room, RoomEvent, Track } from 'https://cdn.jsdelivr.net/npm/livekit-client@2.13.3/dist/livekit-client.esm.mjs';
+
+    const roomId = ${JSON.stringify(safeId)};
+    const $ = (id) => document.getElementById(id);
+    let room = null;
+    let micOn = true;
+    let camOn = false;
+    let screenOn = false;
+
+    function ensureTile(identity, label) {
+      let tile = document.getElementById('tile-' + identity);
+      if (!tile) {
+        tile = document.createElement('div');
+        tile.id = 'tile-' + identity;
+        tile.className = 'tile';
+        tile.innerHTML = '<div class="media" style="flex:1; display:flex; align-items:center; justify-content:center;"></div><div class="tile-name"></div>';
+        $('grid').appendChild(tile);
+      }
+      tile.querySelector('.tile-name').textContent = label || identity;
+      return tile;
+    }
+
+    function removeTile(identity) {
+      const tile = document.getElementById('tile-' + identity);
+      if (tile) tile.remove();
+    }
 
     $('joinBtn').addEventListener('click', async () => {
       $('error').textContent = '';
       $('joinBtn').disabled = true;
-      $('stateBadge').textContent = 'joining';
-      $('stateBadge').className = 'badge joining';
-      const res = await fetch('/api/session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: $('url').value,
-          provider: $('provider').value,
-          voice: $('voice').value,
-          mode: $('mode').value,
-          botName: $('botName').value,
-          customPrompt: $('customPrompt').value,
-          enableScreenVision: $('screenVision').checked,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        $('error').textContent = data.error || 'Failed to join';
-        await refreshStatus();
-        return;
+      try {
+        const name = $('nameInput').value.trim() || 'Guest';
+        const res = await fetch('/api/public/rooms/' + encodeURIComponent(roomId) + '/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to join');
+
+        room = new Room({ adaptiveStream: true, dynacast: true });
+
+        room.on(RoomEvent.ParticipantConnected, (p) => ensureTile(p.identity, p.name || p.identity));
+        room.on(RoomEvent.ParticipantDisconnected, (p) => {
+          removeTile(p.identity);
+          removeTile(p.identity + '-screen');
+        });
+        room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
+          const ids = new Set(speakers.map((s) => s.identity));
+          document.querySelectorAll('.tile').forEach((t) => {
+            const id = t.id.replace(/^tile-/, '');
+            t.classList.toggle('speaking', ids.has(id));
+          });
+        });
+        room.on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
+          if (track.kind === Track.Kind.Audio) {
+            const el = track.attach();
+            $('audioContainer').appendChild(el);
+          } else if (track.kind === Track.Kind.Video) {
+            const isScreen = pub.source === Track.Source.ScreenShare;
+            const tile = ensureTile(
+              isScreen ? participant.identity + '-screen' : participant.identity,
+              (participant.name || participant.identity) + (isScreen ? ' (画面共有)' : ''),
+            );
+            const media = tile.querySelector('.media');
+            media.innerHTML = '';
+            media.appendChild(track.attach());
+          }
+        });
+        room.on(RoomEvent.TrackUnsubscribed, (track, pub, participant) => {
+          track.detach().forEach((el) => el.remove());
+          if (pub.source === Track.Source.ScreenShare) {
+            removeTile(participant.identity + '-screen');
+          }
+        });
+        room.on(RoomEvent.Disconnected, () => {
+          $('status').textContent = '切断されました';
+          $('controls').style.display = 'none';
+          $('grid').style.display = 'none';
+          $('joinCard').style.display = 'block';
+          $('joinBtn').disabled = false;
+        });
+
+        await room.connect(data.livekitUrl, data.token);
+        await room.localParticipant.setMicrophoneEnabled(true);
+
+        $('joinCard').style.display = 'none';
+        $('grid').style.display = 'grid';
+        $('controls').style.display = 'flex';
+        $('status').textContent = '参加中 (' + name + ')';
+
+        ensureTile(room.localParticipant.identity, name + ' (あなた)');
+        room.remoteParticipants.forEach((p) => ensureTile(p.identity, p.name || p.identity));
+      } catch (e) {
+        $('error').textContent = e.message;
+        $('joinBtn').disabled = false;
       }
-      renderStatus(data);
+    });
+
+    $('micBtn').addEventListener('click', async () => {
+      if (!room) return;
+      micOn = !micOn;
+      await room.localParticipant.setMicrophoneEnabled(micOn);
+      $('micBtn').textContent = micOn ? 'マイク: ON' : 'マイク: OFF';
+      $('micBtn').className = micOn ? 'secondary' : 'danger';
+    });
+
+    $('camBtn').addEventListener('click', async () => {
+      if (!room) return;
+      camOn = !camOn;
+      await room.localParticipant.setCameraEnabled(camOn);
+      $('camBtn').textContent = camOn ? 'カメラ: ON' : 'カメラ: OFF';
+      $('camBtn').className = camOn ? 'active' : 'secondary';
+    });
+
+    $('screenBtn').addEventListener('click', async () => {
+      if (!room) return;
+      screenOn = !screenOn;
+      await room.localParticipant.setScreenShareEnabled(screenOn);
+      $('screenBtn').textContent = screenOn ? '画面共有を停止' : '画面共有';
+      $('screenBtn').className = screenOn ? 'active' : 'secondary';
     });
 
     $('leaveBtn').addEventListener('click', async () => {
-      $('error').textContent = '';
-      const res = await fetch('/api/session', { method: 'DELETE' });
-      $('preview').style.display = 'none';
-      renderStatus(await res.json());
+      if (room) await room.disconnect();
     });
-
-    $('muteBtn').addEventListener('click', async () => {
-      const res = await fetch('/api/session/mute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ muted: !current.muted }),
-      });
-      renderStatus(await res.json());
-    });
-
-    $('visionBtn').addEventListener('click', async () => {
-      const res = await fetch('/api/session/vision', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: !current.screenVisionEnabled }),
-      });
-      renderStatus(await res.json());
-    });
-
-    function refreshShot() {
-      const img = $('preview');
-      img.src = '/api/session/screenshot?t=' + Date.now();
-      img.style.display = 'block';
-      $('moveControls').style.display = 'flex';
-    }
-
-    $('shotBtn').addEventListener('click', refreshShot);
-
-    $('preview').addEventListener('click', async (e) => {
-      const img = $('preview');
-      const rect = img.getBoundingClientRect();
-      const x = Math.round(((e.clientX - rect.left) / rect.width) * 1280);
-      const y = Math.round(((e.clientY - rect.top) / rect.height) * 720);
-      await fetch('/api/session/click', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ x, y }),
-      });
-      setTimeout(refreshShot, 700);
-    });
-
-    document.querySelectorAll('#moveControls button[data-key]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        await fetch('/api/session/key', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ key: btn.dataset.key }),
-        });
-        setTimeout(refreshShot, 400);
-      });
-    });
-
-    $('sayBtn').addEventListener('click', async () => {
-      const text = $('sayText').value.trim();
-      if (!text) return;
-      const res = await fetch('/api/session/say', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-      if (res.ok) $('sayText').value = '';
-    });
-
-    loadConfig().then(refreshStatus);
-    setInterval(refreshStatus, 5000);
   </script>
 </body>
 </html>`;
+}
