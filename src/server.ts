@@ -524,6 +524,31 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
             removeTile(participant.identity + '-screen');
           }
         });
+        room.on(RoomEvent.LocalTrackPublished, (pub, participant) => {
+          if (pub.kind === Track.Kind.Video && pub.track) {
+            const isScreen = pub.source === Track.Source.ScreenShare;
+            const tile = ensureTile(
+              isScreen ? participant.identity + '-screen' : participant.identity,
+              (participant.name || participant.identity) + (isScreen ? ' (画面共有・あなた)' : ' (あなた)'),
+            );
+            const media = tile.querySelector('.media');
+            media.innerHTML = '';
+            const el = pub.track.attach();
+            el.muted = true;
+            media.appendChild(el);
+          }
+        });
+        room.on(RoomEvent.LocalTrackUnpublished, (pub, participant) => {
+          if (pub.kind === Track.Kind.Video) {
+            pub.track?.detach().forEach((el) => el.remove());
+            if (pub.source === Track.Source.ScreenShare) {
+              removeTile(participant.identity + '-screen');
+            } else {
+              const tile = document.getElementById('tile-' + participant.identity);
+              if (tile) tile.querySelector('.media').innerHTML = '';
+            }
+          }
+        });
         room.on(RoomEvent.Disconnected, () => {
           $('status').textContent = '切断されました';
           $('controls').style.display = 'none';
