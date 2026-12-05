@@ -15,7 +15,12 @@ import {
   type VoiceProvider,
 } from './config.js';
 import { LiveKitAgentSession } from './livekit/agentSession.js';
-import { RecordingService, type RecordingInfo } from './livekit/recordingService.js';
+import {
+  RecordingService,
+  type RecordingInfo,
+  type RecordingObjectStream,
+  type StoredRecording,
+} from './livekit/recordingService.js';
 import { createRealtimeProvider } from './providers/index.js';
 
 export interface CreateRoomRequest {
@@ -303,6 +308,18 @@ export class RoomManager {
     rec.stoppedAt = new Date().toISOString();
     room.activeRecording = null;
     return this.toSummary(room);
+  }
+
+  async listStoredRecordings(): Promise<StoredRecording[]> {
+    return await this.recorder.listStoredRecordings();
+  }
+
+  async getRecordingObject(key: string, range?: string): Promise<RecordingObjectStream> {
+    return await this.recorder.getRecordingObject(key, range);
+  }
+
+  async deleteStoredRecording(key: string): Promise<void> {
+    await this.recorder.deleteStoredRecording(key);
   }
 
   async deleteRoom(id: string): Promise<void> {

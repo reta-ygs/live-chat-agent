@@ -1,10 +1,17 @@
 import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+  S3Client,
+} from '@aws-sdk/client-s3';
+import {
   EgressClient,
   EncodedFileOutput,
   EncodedFileType,
   EncodingOptionsPreset,
   S3Upload,
 } from 'livekit-server-sdk';
+import type { Readable } from 'node:stream';
 import type { AppConfig, RecordingFormat } from '../config.js';
 
 export interface RecordingInfo {
@@ -17,9 +24,26 @@ export interface RecordingInfo {
   status: 'recording' | 'stopped';
 }
 
+export interface StoredRecording {
+  key: string;
+  name: string;
+  size: number;
+  lastModified: string;
+  kind: 'video' | 'audio' | 'other';
+}
+
+export interface RecordingObjectStream {
+  body: ReadableStream<Uint8Array>;
+  contentType: string;
+  contentLength?: number;
+  contentRange?: string;
+  statusCode: 200 | 206;
+}
+
 export class RecordingService {
   private readonly config: AppConfig;
   private readonly client: EgressClient | null;
+  private readonly s3: S3Client | null;
 
   constructor(config: AppConfig) {
     this.config = config;
@@ -29,10 +53,39 @@ export class RecordingService {
     } else {
       this.client = null;
     }
+
+    if (config.r2) {
+      this.s3 = new S3Client({
+        region: 'auto',
+        endpoint: `https://${config.r2.accountId}.r2.cloudflarestorage.com`,
+        forcePathStyle: true,
+        credentials: {
+          accessKeyId: config.r2.accessKeyId,
+          secretAccessKey: config.r2.secretAccessKey,
+        },
+      });
+    } else {
+      this.s3 = null;
+    }
   }
 
   isConfigured(): boolean {
     return Boolean(this.client && this.config.r2);
+  }
+
+  isStorageConfigured(): boolean {
+    return Boolean(this.s3 && this.config.r2);
+  }
+
+  private assertAllowedKey(key: string): string {
+    if (!this.config.r2) {
+      throw new Error('R2 storage is not configured.');
+    }
+    const prefix = `${this.config.r2.prefix}/`;
+    if (!key || !key.startsWith(prefix) || key.includes('..')) {
+      throw new Error('Invalid recording key.');
+    }
+    return key;
   }
 
   async startRecording(roomName: string, format: RecordingFormat): Promise<RecordingInfo> {
@@ -91,4 +144,105 @@ export class RecordingService {
     if (!this.client) return;
     await this.client.stopEgress(egressId);
   }
+
+  async listStoredRecordings(): Promise<StoredRecording[]> {
+    if (!this.s3 || !this.config.r2) {
+      return [];
+    }
+    const prefix = `${this.config.r2.prefix}/`;
+    const res = await this.s3.send(
+      new ListObjectsV2Command({
+        Bucket: this.config.r2.bucket,
+        Prefix: prefix,
+        MaxKeys: 200,
+      }),
+    );
+
+    const items = (res.Contents ?? [])
+      .filter((obj) => Boolean(obj.Key) && (obj.Size ?? 0) > 0)
+      .map((obj): StoredRecording => {
+        const key = obj.Key!;
+        const lower = key.toLowerCase();
+        const kind = lower.endsWith('.mp4') || lower.endsWith('.webm')
+          ? 'video'
+          : lower.endsWith('.ogg') || lower.endsWith('.m4a') || lower.endsWith('.wav')
+            ? 'audio'
+            : 'other';
+        return {
+          key,
+          name: key.slice(prefix.length),
+          size: obj.Size ?? 0,
+          lastModified: (obj.LastModified ?? new Date(0)).toISOString(),
+          kind,
+        };
+      })
+      .sort((a, b) => b.lastModified.localeCompare(a.lastModified));
+
+    return items;
+  }
+
+  async getRecordingObject(key: string, range?: string): Promise<RecordingObjectStream> {
+    if (!this.s3 || !this.config.r2) {
+      throw new Error('R2 storage is not configured.');
+    }
+    const safeKey = this.assertAllowedKey(key);
+    const res = await this.s3.send(
+      new GetObjectCommand({
+        Bucket: this.config.r2.bucket,
+        Key: safeKey,
+        Range: range || undefined,
+      }),
+    );
+
+    if (!res.Body) {
+      throw new Error('Recording object body is empty.');
+    }
+
+    const webStream =
+      typeof (res.Body as { transformToWebStream?: () => ReadableStream<Uint8Array> })
+        .transformToWebStream === 'function'
+        ? (res.Body as { transformToWebStream: () => ReadableStream<Uint8Array> }).transformToWebStream()
+        : nodeReadableToWebStream(res.Body as Readable);
+
+    const lower = safeKey.toLowerCase();
+    const fallbackType = lower.endsWith('.mp4')
+      ? 'video/mp4'
+      : lower.endsWith('.ogg')
+        ? 'audio/ogg'
+        : 'application/octet-stream';
+
+    return {
+      body: webStream,
+      contentType: res.ContentType || fallbackType,
+      contentLength: res.ContentLength,
+      contentRange: res.ContentRange,
+      statusCode: res.ContentRange ? 206 : 200,
+    };
+  }
+
+  async deleteStoredRecording(key: string): Promise<void> {
+    if (!this.s3 || !this.config.r2) {
+      throw new Error('R2 storage is not configured.');
+    }
+    const safeKey = this.assertAllowedKey(key);
+    await this.s3.send(
+      new DeleteObjectCommand({
+        Bucket: this.config.r2.bucket,
+        Key: safeKey,
+      }),
+    );
+  }
+}
+
+function nodeReadableToWebStream(readable: Readable): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      readable.on('data', (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)));
+      readable.on('end', () => controller.close());
+      readable.on('error', (err) => controller.error(err));
+    },
+    cancel() {
+      readable.destroy();
+    },
+  });
 }

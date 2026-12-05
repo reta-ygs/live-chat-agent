@@ -131,6 +131,56 @@ export function createAdminApp(config: AppConfig, rooms: RoomManager): Hono {
     }
   });
 
+  app.get('/api/recordings', async (c) => {
+    try {
+      return c.json({ recordings: await rooms.listStoredRecordings() });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
+  app.get('/api/recordings/file', async (c) => {
+    const key = c.req.query('key') ?? '';
+    const download = c.req.query('download') === '1';
+    const range = c.req.header('range') ?? undefined;
+    try {
+      const obj = await rooms.getRecordingObject(key, range);
+      const headers = new Headers({
+        'Content-Type': obj.contentType,
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, max-age=300',
+      });
+      if (obj.contentLength !== undefined) {
+        headers.set('Content-Length', String(obj.contentLength));
+      }
+      if (obj.contentRange) {
+        headers.set('Content-Range', obj.contentRange);
+      }
+      if (download) {
+        const filename = key.split('/').pop() || 'recording';
+        headers.set('Content-Disposition', `attachment; filename="${filename.replaceAll('"', '')}"`);
+      }
+      return new Response(obj.body, {
+        status: obj.statusCode,
+        headers,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const code = message.includes('Invalid') ? 400 : 404;
+      return c.json({ error: message }, code);
+    }
+  });
+
+  app.delete('/api/recordings', async (c) => {
+    const key = c.req.query('key') ?? '';
+    try {
+      await rooms.deleteStoredRecording(key);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
   app.get('/', (c) => c.html(ADMIN_HTML));
 
   return app;
@@ -263,6 +313,21 @@ const ADMIN_HTML = `<!doctype html>
 
   <div id="roomsContainer"></div>
 
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <h2 style="margin:0;">録画・録音一覧（R2）</h2>
+      <button id="refreshRecBtn" class="secondary">更新</button>
+    </div>
+    <div id="playerWrap" style="display:none; margin-bottom:14px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+        <span id="playerTitle" style="font-size:0.86rem; color:var(--muted);"></span>
+        <button id="closePlayerBtn" class="secondary">閉じる</button>
+      </div>
+      <div id="playerMount"></div>
+    </div>
+    <div id="recordingsContainer" style="color:var(--muted); font-size:0.9rem;">読み込み中...</div>
+  </div>
+
   <script>
     let cfg = null;
     const $ = (id) => document.getElementById(id);
@@ -386,7 +451,68 @@ const ADMIN_HTML = `<!doctype html>
       }
     });
 
-    loadConfig().then(refreshRooms);
+    function formatBytes(bytes) {
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    async function refreshRecordings() {
+      const el = $('recordingsContainer');
+      if (!cfg?.recordingConfigured) {
+        el.textContent = 'R2 が未設定です（R2_ACCOUNT_ID / R2_BUCKET / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY を設定すると一覧・再生できます）。';
+        return;
+      }
+      try {
+        const { recordings } = await (await fetch('/api/recordings')).json();
+        if (!recordings.length) {
+          el.textContent = '保存された録画・録音はまだありません。';
+          return;
+        }
+        el.innerHTML = recordings.map((rec) => {
+          const encodedKey = encodeURIComponent(rec.key);
+          const dt = new Date(rec.lastModified).toLocaleString('ja-JP');
+          return \`
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-top:1px solid var(--border); flex-wrap:wrap;">
+              <div>
+                <div style="color:var(--fg); font-family:ui-monospace, monospace; font-size:0.85rem;">\${rec.name}</div>
+                <div style="font-size:0.78rem; color:var(--muted);">\${dt} ・ \${formatBytes(rec.size)}</div>
+              </div>
+              <div class="actions">
+                <button class="secondary" onclick="playRecording('\${encodedKey}', '\${rec.kind}', '\${rec.name.replace(/'/g, "\\'")}')">再生</button>
+                <a href="/api/recordings/file?key=\${encodedKey}&download=1" style="text-decoration:none;"><button class="secondary" type="button">DL</button></a>
+                <button class="danger" onclick="deleteRecording('\${encodedKey}')">削除</button>
+              </div>
+            </div>
+          \`;
+        }).join('');
+      } catch (e) {
+        el.textContent = '録画一覧の取得に失敗しました: ' + e.message;
+      }
+    }
+
+    window.playRecording = (encodedKey, kind, name) => {
+      const src = '/api/recordings/file?key=' + encodedKey;
+      $('playerTitle').textContent = name;
+      $('playerMount').innerHTML = kind === 'audio'
+        ? \`<audio controls autoplay style="width:100%;" src="\${src}"></audio>\`
+        : \`<video controls autoplay style="width:100%; max-height:460px; background:#000; border-radius:8px;" src="\${src}"></video>\`;
+      $('playerWrap').style.display = 'block';
+    };
+
+    window.deleteRecording = async (encodedKey) => {
+      if (!confirm('この録画ファイルを削除しますか？')) return;
+      await fetch('/api/recordings?key=' + encodedKey, { method: 'DELETE' });
+      await refreshRecordings();
+    };
+
+    $('closePlayerBtn').addEventListener('click', () => {
+      $('playerMount').innerHTML = '';
+      $('playerWrap').style.display = 'none';
+    });
+    $('refreshRecBtn').addEventListener('click', refreshRecordings);
+
+    loadConfig().then(() => Promise.all([refreshRooms(), refreshRecordings()]));
     setInterval(refreshRooms, 5000);
   </script>
 </body>

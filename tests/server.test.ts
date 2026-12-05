@@ -71,4 +71,13 @@ describe('Admin & Public Hono servers', () => {
     const res = await publicApp.request('/r/nonexistent');
     expect(res.status).toBe(404);
   });
+
+  it('returns empty recordings list when R2 is not configured and rejects invalid key', async () => {
+    const listRes = await adminApp.request('/api/recordings');
+    expect(listRes.status).toBe(200);
+    expect(await listRes.json()).toEqual({ recordings: [] });
+
+    const fileRes = await adminApp.request('/api/recordings/file?key=../secret');
+    expect(fileRes.status).toBe(404);
+  });
 });
