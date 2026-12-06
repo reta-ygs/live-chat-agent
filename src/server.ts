@@ -539,12 +539,15 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     button.secondary { background: var(--border); color: var(--fg); }
     button.danger { background: var(--danger); }
     button.active { background: var(--ok); color: #0b110d; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
     #grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; flex: 1; }
     .tile { background: var(--card); border: 2px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; justify-content: space-between; min-height: 180px; position: relative; overflow: hidden; }
     .tile.speaking { border-color: var(--ok); }
     .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; border-radius: 8px; }
     .tile-name { font-size: 0.9rem; font-weight: 600; margin-top: 8px; }
-    #controls { display: none; justify-content: center; gap: 10px; flex-wrap: wrap; padding: 14px; border-top: 1px solid var(--border); background: var(--card); }
+    #controls { display: none; justify-content: center; align-items: center; gap: 10px; flex-wrap: wrap; padding: 14px; border-top: 1px solid var(--border); background: var(--card); }
+    #controls select { background: var(--border); color: var(--fg); border: 1px solid #3a435a; border-radius: 8px; padding: 10px 12px; font-size: 0.94rem; font-weight: 600; cursor: pointer; }
+    #controls select:disabled { opacity: 0.45; cursor: not-allowed; }
     .error { color: #ff8080; font-size: 0.88rem; margin-top: 8px; }
   </style>
 </head>
@@ -570,6 +573,15 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
   <div id="controls">
     <button id="micBtn" class="secondary">マイク: ON</button>
     <button id="camBtn" class="secondary">カメラ: OFF</button>
+    <select id="bgSelect" aria-label="バーチャル背景">
+      <option value="blur" selected>背景: ぼかし</option>
+      <option value="none">背景: なし</option>
+      <option value="preset-studio">背景: スタジオ</option>
+      <option value="preset-gradient">背景: グラデーション</option>
+      <option value="custom">背景: 画像を選択...</option>
+    </select>
+    <button id="bgFileBtn" class="secondary" style="display:none;">画像変更</button>
+    <input id="bgFileInput" type="file" accept="image/*" style="display:none;" />
     <button id="screenBtn" class="secondary">画面共有</button>
     <button id="leaveBtn" class="danger">退出</button>
   </div>
@@ -583,6 +595,121 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     let micOn = true;
     let camOn = false;
     let screenOn = false;
+    let bgSupported = true;
+    let bgMode = 'blur';
+    let customBgUrl = null;
+    let bgBusy = false;
+    let trackProcessorsPromise = null;
+    const presetBgUrls = {};
+
+    function loadTrackProcessors() {
+      if (!trackProcessorsPromise) {
+        trackProcessorsPromise = import('https://cdn.jsdelivr.net/npm/@livekit/track-processors/+esm')
+          .then((mod) => {
+            if (!mod.supportsBackgroundProcessors || !mod.supportsBackgroundProcessors()) {
+              return null;
+            }
+            return mod;
+          })
+          .catch((err) => {
+            console.warn('Failed to load @livekit/track-processors:', err);
+            return null;
+          });
+      }
+      return trackProcessorsPromise;
+    }
+
+    loadTrackProcessors().then((mod) => {
+      if (!mod) {
+        bgSupported = false;
+        bgMode = 'none';
+        $('bgSelect').innerHTML = '<option value="none">背景: 非対応</option>';
+        $('bgSelect').disabled = true;
+        $('bgFileBtn').style.display = 'none';
+      }
+    });
+
+    function getPresetBgUrl(kind) {
+      if (presetBgUrls[kind]) return presetBgUrls[kind];
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+      if (kind === 'studio') {
+        const bg = ctx.createRadialGradient(640, 280, 60, 640, 360, 760);
+        bg.addColorStop(0, '#2a344a');
+        bg.addColorStop(0.55, '#171c28');
+        bg.addColorStop(1, '#0b0e14');
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, 1280, 720);
+        const glow = ctx.createRadialGradient(220, 140, 10, 220, 140, 420);
+        glow.addColorStop(0, 'rgba(91, 140, 255, 0.18)');
+        glow.addColorStop(1, 'rgba(91, 140, 255, 0)');
+        ctx.fillStyle = glow;
+        ctx.fillRect(0, 0, 1280, 720);
+      } else {
+        const bg = ctx.createLinearGradient(0, 0, 1280, 720);
+        bg.addColorStop(0, '#1e293b');
+        bg.addColorStop(0.5, '#312e81');
+        bg.addColorStop(1, '#0f766e');
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, 1280, 720);
+      }
+      presetBgUrls[kind] = canvas.toDataURL('image/png');
+      return presetBgUrls[kind];
+    }
+
+    async function createBgProcessor(mode) {
+      if (!bgSupported || mode === 'none') return null;
+      const mod = await loadTrackProcessors();
+      if (!mod) return null;
+      if (mode === 'blur') {
+        return mod.BackgroundBlur(10);
+      }
+      if (mode === 'preset-studio') {
+        return mod.VirtualBackground(getPresetBgUrl('studio'));
+      }
+      if (mode === 'preset-gradient') {
+        return mod.VirtualBackground(getPresetBgUrl('gradient'));
+      }
+      if (mode === 'custom' && customBgUrl) {
+        return mod.VirtualBackground(customBgUrl);
+      }
+      return null;
+    }
+
+    async function applyBgModeToActiveCamera(mode) {
+      if (!room || !camOn) return;
+      const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+      const videoTrack = camPub?.videoTrack;
+      if (!videoTrack) return;
+
+      bgBusy = true;
+      $('bgSelect').disabled = true;
+      $('bgFileBtn').disabled = true;
+      const prevStatus = $('status').textContent;
+      try {
+        if (mode === 'none') {
+          await videoTrack.stopProcessor();
+        } else {
+          $('status').textContent = '背景を適用中...';
+          const processor = await createBgProcessor(mode);
+          if (processor) {
+            await videoTrack.setProcessor(processor);
+          } else {
+            await videoTrack.stopProcessor();
+          }
+        }
+        $('status').textContent = prevStatus;
+      } catch (e) {
+        console.error('Background processor error:', e);
+        $('status').textContent = '背景の切替に失敗しました: ' + (e?.message || e);
+      } finally {
+        bgBusy = false;
+        $('bgSelect').disabled = !bgSupported;
+        $('bgFileBtn').disabled = false;
+      }
+    }
 
     function ensureTile(identity, label) {
       let tile = document.getElementById('tile-' + identity);
@@ -676,6 +803,15 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
           }
         });
         room.on(RoomEvent.Disconnected, () => {
+          camOn = false;
+          screenOn = false;
+          micOn = true;
+          $('micBtn').textContent = 'マイク: ON';
+          $('micBtn').className = 'secondary';
+          $('camBtn').textContent = 'カメラ: OFF';
+          $('camBtn').className = 'secondary';
+          $('screenBtn').textContent = '画面共有';
+          $('screenBtn').className = 'secondary';
           $('status').textContent = '切断されました';
           $('controls').style.display = 'none';
           $('grid').style.display = 'none';
@@ -708,11 +844,63 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     });
 
     $('camBtn').addEventListener('click', async () => {
-      if (!room) return;
-      camOn = !camOn;
-      await room.localParticipant.setCameraEnabled(camOn);
-      $('camBtn').textContent = camOn ? 'カメラ: ON' : 'カメラ: OFF';
-      $('camBtn').className = camOn ? 'active' : 'secondary';
+      if (!room || bgBusy) return;
+      const nextCamOn = !camOn;
+      $('camBtn').disabled = true;
+      $('bgSelect').disabled = true;
+      $('bgFileBtn').disabled = true;
+      try {
+        if (nextCamOn) {
+          $('camBtn').textContent = bgMode === 'none' || !bgSupported ? 'カメラ起動中...' : 'カメラ起動中 (背景読込)...';
+          const processor = await createBgProcessor(bgMode);
+          await room.localParticipant.setCameraEnabled(
+            true,
+            processor ? { processor } : undefined,
+          );
+        } else {
+          await room.localParticipant.setCameraEnabled(false);
+        }
+        camOn = nextCamOn;
+      } catch (e) {
+        console.error('Camera toggle failed:', e);
+        $('status').textContent = 'カメラ切替エラー: ' + (e?.message || e);
+      } finally {
+        $('camBtn').disabled = false;
+        $('bgSelect').disabled = !bgSupported;
+        $('bgFileBtn').disabled = false;
+        $('camBtn').textContent = camOn ? 'カメラ: ON' : 'カメラ: OFF';
+        $('camBtn').className = camOn ? 'active' : 'secondary';
+      }
+    });
+
+    $('bgSelect').addEventListener('change', async (ev) => {
+      const nextMode = ev.target.value;
+      if (nextMode === 'custom' && !customBgUrl) {
+        $('bgSelect').value = bgMode;
+        $('bgFileInput').click();
+        return;
+      }
+      bgMode = nextMode;
+      $('bgFileBtn').style.display = bgMode === 'custom' ? 'inline-block' : 'none';
+      await applyBgModeToActiveCamera(bgMode);
+    });
+
+    $('bgFileBtn').addEventListener('click', () => {
+      $('bgFileInput').click();
+    });
+
+    $('bgFileInput').addEventListener('change', async (ev) => {
+      const file = ev.target.files?.[0];
+      $('bgFileInput').value = '';
+      if (!file) return;
+      if (customBgUrl) {
+        URL.revokeObjectURL(customBgUrl);
+      }
+      customBgUrl = URL.createObjectURL(file);
+      bgMode = 'custom';
+      $('bgSelect').value = 'custom';
+      $('bgFileBtn').style.display = 'inline-block';
+      await applyBgModeToActiveCamera('custom');
     });
 
     $('screenBtn').addEventListener('click', async () => {
