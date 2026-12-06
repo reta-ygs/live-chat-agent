@@ -7,8 +7,47 @@ import {
   type AppConfig,
 } from './config.js';
 import type { CreateRoomRequest, RoomManager } from './roomManager.js';
+import type { LeaderStatus } from './leaderElection.js';
 
-export function createAdminApp(config: AppConfig, rooms: RoomManager): Hono {
+const ALWAYS_LEADER: LeaderStatus = {
+  enabled: false,
+  identity: 'local',
+  isLeader: () => true,
+};
+
+function attachReadinessAndLeaderGuard(app: Hono, leaderStatus: LeaderStatus): void {
+  app.get('/readyz', (c) => {
+    const leader = leaderStatus.isLeader();
+    return c.json(
+      {
+        ok: leader,
+        leader,
+        leaderElectionEnabled: leaderStatus.enabled,
+        identity: leaderStatus.identity,
+      },
+      leader ? 200 : 503,
+    );
+  });
+
+  app.use('*', async (c, next) => {
+    const path = c.req.path;
+    if (path === '/healthz' || path === '/readyz' || leaderStatus.isLeader()) {
+      await next();
+      return;
+    }
+    c.header('Retry-After', '2');
+    if (path.startsWith('/api/')) {
+      return c.json({ error: 'Standby instance; not currently serving traffic.' }, 503);
+    }
+    return c.text('Service Unavailable (standby instance)', 503);
+  });
+}
+
+export function createAdminApp(
+  config: AppConfig,
+  rooms: RoomManager,
+  leaderStatus: LeaderStatus = ALWAYS_LEADER,
+): Hono {
   const app = new Hono();
 
   app.get('/healthz', (c) =>
@@ -19,6 +58,8 @@ export function createAdminApp(config: AppConfig, rooms: RoomManager): Hono {
       activeRooms: rooms.listRooms().length,
     }),
   );
+
+  attachReadinessAndLeaderGuard(app, leaderStatus);
 
   app.get('/api/config', (c) => {
     const availableProviders = [
@@ -186,10 +227,15 @@ export function createAdminApp(config: AppConfig, rooms: RoomManager): Hono {
   return app;
 }
 
-export function createPublicApp(rooms: RoomManager): Hono {
+export function createPublicApp(
+  rooms: RoomManager,
+  leaderStatus: LeaderStatus = ALWAYS_LEADER,
+): Hono {
   const app = new Hono();
 
   app.get('/healthz', (c) => c.json({ ok: true }));
+
+  attachReadinessAndLeaderGuard(app, leaderStatus);
 
   app.get('/api/public/rooms/:id', (c) => {
     const info = rooms.getPublicRoomInfo(c.req.param('id'));
