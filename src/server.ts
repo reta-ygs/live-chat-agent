@@ -742,7 +742,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       return null;
     }
 
-    async function applyBgModeToActiveCamera(mode) {
+    async function applyBgModeToActiveCamera(mode, alreadyLocked = false) {
       if (!room || !camOn) return true;
       const targetRoom = room;
       const targetSession = activeRoomSession;
@@ -750,9 +750,12 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       const videoTrack = camPub?.videoTrack;
       if (!videoTrack) return true;
 
-      bgBusy = true;
-      $('bgSelect').disabled = true;
-      $('bgFileBtn').disabled = true;
+      if (!alreadyLocked) {
+        bgBusy = true;
+        $('camBtn').disabled = true;
+        $('bgSelect').disabled = true;
+        $('bgFileBtn').disabled = true;
+      }
       const prevStatus = $('status').textContent;
       try {
         if (mode === 'none') {
@@ -778,8 +781,9 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         }
         return false;
       } finally {
-        if (activeRoomSession === targetSession) {
+        if (!alreadyLocked && activeRoomSession === targetSession) {
           bgBusy = false;
+          $('camBtn').disabled = false;
           $('bgSelect').disabled = !bgSupported;
           $('bgFileBtn').disabled = false;
         }
@@ -927,23 +931,45 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       $('micBtn').className = micOn ? 'secondary' : 'danger';
     });
 
+    // Privacy-first fail-closed policy (intentional):
+    // When a virtual background mode (default: blur) is selected and processor
+    // loading/initialization fails, keep the camera OFF rather than falling back
+    // to unprocessed video so the user's surroundings are never exposed unexpectedly.
     $('camBtn').addEventListener('click', async () => {
       if (!room || bgBusy) return;
       const targetRoom = room;
       const targetSession = activeRoomSession;
       const nextCamOn = !camOn;
+      bgBusy = true;
       $('camBtn').disabled = true;
       $('bgSelect').disabled = true;
       $('bgFileBtn').disabled = true;
       try {
         if (nextCamOn) {
           $('camBtn').textContent = bgMode === 'none' || !bgSupported ? 'カメラ起動中...' : 'カメラ起動中 (背景読込)...';
-          const processor = await createBgProcessor(bgMode);
-          if (room !== targetRoom || activeRoomSession !== targetSession) return;
-          await targetRoom.localParticipant.setCameraEnabled(
-            true,
-            processor ? { processor } : undefined,
-          );
+          const existingTrack = targetRoom.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack;
+          if (existingTrack) {
+            if (bgMode === 'none' || !bgSupported) {
+              await existingTrack.stopProcessor();
+            } else {
+              const processor = await createBgProcessor(bgMode);
+              if (room !== targetRoom || activeRoomSession !== targetSession) return;
+              if (processor) {
+                await existingTrack.setProcessor(processor);
+              } else {
+                await existingTrack.stopProcessor();
+              }
+            }
+            if (room !== targetRoom || activeRoomSession !== targetSession) return;
+            await targetRoom.localParticipant.setCameraEnabled(true);
+          } else {
+            const processor = await createBgProcessor(bgMode);
+            if (room !== targetRoom || activeRoomSession !== targetSession) return;
+            await targetRoom.localParticipant.setCameraEnabled(
+              true,
+              processor ? { processor } : undefined,
+            );
+          }
         } else {
           await targetRoom.localParticipant.setCameraEnabled(false);
         }
@@ -959,6 +985,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         }
       } finally {
         if (room === targetRoom && activeRoomSession === targetSession) {
+          bgBusy = false;
           $('camBtn').disabled = false;
           $('bgSelect').disabled = !bgSupported;
           $('bgFileBtn').disabled = false;
@@ -999,40 +1026,56 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     $('bgFileInput').addEventListener('change', async (ev) => {
       const file = ev.target.files?.[0];
       $('bgFileInput').value = '';
-      if (!file) return;
+      if (!file || bgBusy) return;
       const prevMode = bgMode;
       const prevCustomUrl = customBgUrl;
       const targetSession = activeRoomSession;
+      bgBusy = true;
+      $('camBtn').disabled = true;
+      $('bgSelect').disabled = true;
+      $('bgFileBtn').disabled = true;
       let nextUrl = null;
       try {
-        nextUrl = await prepareCustomBgImage(file);
-      } catch (e) {
-        console.error('Failed to prepare custom background image:', e);
-        $('status').textContent = '背景画像エラー: ' + (e?.message || e);
-        $('bgSelect').value = prevMode;
-        $('bgFileBtn').style.display = prevMode === 'custom' ? 'inline-block' : 'none';
-        return;
-      }
-      if (activeRoomSession !== targetSession) {
-        URL.revokeObjectURL(nextUrl);
-        return;
-      }
-      customBgUrl = nextUrl;
-      bgMode = 'custom';
-      $('bgSelect').value = 'custom';
-      $('bgFileBtn').style.display = 'inline-block';
-      const ok = await applyBgModeToActiveCamera('custom');
-      if (ok) {
-        if (prevCustomUrl) {
-          URL.revokeObjectURL(prevCustomUrl);
+        try {
+          nextUrl = await prepareCustomBgImage(file);
+        } catch (e) {
+          console.error('Failed to prepare custom background image:', e);
+          if (activeRoomSession === targetSession) {
+            $('status').textContent = '背景画像エラー: ' + (e?.message || e);
+            $('bgSelect').value = prevMode;
+            $('bgFileBtn').style.display = prevMode === 'custom' ? 'inline-block' : 'none';
+          }
+          return;
         }
-      } else {
-        URL.revokeObjectURL(nextUrl);
+        if (activeRoomSession !== targetSession) {
+          URL.revokeObjectURL(nextUrl);
+          return;
+        }
+        customBgUrl = nextUrl;
+        bgMode = 'custom';
+        $('bgSelect').value = 'custom';
+        $('bgFileBtn').style.display = 'inline-block';
+        const ok = await applyBgModeToActiveCamera('custom', true);
+        if (ok) {
+          if (prevCustomUrl && prevCustomUrl !== nextUrl) {
+            URL.revokeObjectURL(prevCustomUrl);
+          }
+        } else {
+          if (customBgUrl === nextUrl) {
+            customBgUrl = prevCustomUrl;
+            const fallbackMode = prevMode === 'custom' && !prevCustomUrl ? 'blur' : prevMode;
+            bgMode = bgSupported ? fallbackMode : 'none';
+            $('bgSelect').value = bgMode;
+            $('bgFileBtn').style.display = bgMode === 'custom' ? 'inline-block' : 'none';
+          }
+          URL.revokeObjectURL(nextUrl);
+        }
+      } finally {
         if (activeRoomSession === targetSession) {
-          customBgUrl = prevCustomUrl;
-          bgMode = prevMode;
-          $('bgSelect').value = prevMode;
-          $('bgFileBtn').style.display = prevMode === 'custom' ? 'inline-block' : 'none';
+          bgBusy = false;
+          $('camBtn').disabled = false;
+          $('bgSelect').disabled = !bgSupported;
+          $('bgFileBtn').disabled = false;
         }
       }
     });
