@@ -590,8 +590,15 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     import { Room, RoomEvent, Track } from 'https://cdn.jsdelivr.net/npm/livekit-client@2.13.3/dist/livekit-client.esm.mjs';
 
     const roomId = ${JSON.stringify(safeId)};
+    const TRACK_PROCESSORS_URL = 'https://cdn.jsdelivr.net/npm/@livekit/track-processors@0.9.0/+esm';
+    const TRACK_PROCESSORS_TIMEOUT_MS = 8000;
+    const MAX_BG_FILE_BYTES = 10 * 1024 * 1024;
+    const MAX_BG_WIDTH = 1920;
+    const MAX_BG_HEIGHT = 1080;
+
     const $ = (id) => document.getElementById(id);
     let room = null;
+    let activeRoomSession = 0;
     let micOn = true;
     let camOn = false;
     let screenOn = false;
@@ -602,30 +609,44 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     let trackProcessorsPromise = null;
     const presetBgUrls = {};
 
+    function markBgUnsupported() {
+      bgSupported = false;
+      bgMode = 'none';
+      $('bgSelect').innerHTML = '<option value="none">背景: 非対応</option>';
+      $('bgSelect').disabled = true;
+      $('bgFileBtn').style.display = 'none';
+    }
+
     function loadTrackProcessors() {
       if (!trackProcessorsPromise) {
-        trackProcessorsPromise = import('https://cdn.jsdelivr.net/npm/@livekit/track-processors/+esm')
+        let timerId = null;
+        const timeoutPromise = new Promise((_, reject) => {
+          timerId = setTimeout(
+            () => reject(new Error('背景モジュールの読み込みがタイムアウトしました')),
+            TRACK_PROCESSORS_TIMEOUT_MS,
+          );
+        });
+        trackProcessorsPromise = Promise.race([import(TRACK_PROCESSORS_URL), timeoutPromise])
           .then((mod) => {
+            clearTimeout(timerId);
             if (!mod.supportsBackgroundProcessors || !mod.supportsBackgroundProcessors()) {
-              return null;
+              return { status: 'unsupported' };
             }
-            return mod;
+            return { status: 'ok', mod };
           })
           .catch((err) => {
+            clearTimeout(timerId);
             console.warn('Failed to load @livekit/track-processors:', err);
-            return null;
+            trackProcessorsPromise = null;
+            return { status: 'error', error: err };
           });
       }
       return trackProcessorsPromise;
     }
 
-    loadTrackProcessors().then((mod) => {
-      if (!mod) {
-        bgSupported = false;
-        bgMode = 'none';
-        $('bgSelect').innerHTML = '<option value="none">背景: 非対応</option>';
-        $('bgSelect').disabled = true;
-        $('bgFileBtn').style.display = 'none';
+    loadTrackProcessors().then((res) => {
+      if (res.status === 'unsupported') {
+        markBgUnsupported();
       }
     });
 
@@ -659,10 +680,53 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       return presetBgUrls[kind];
     }
 
+    async function prepareCustomBgImage(file) {
+      if (!file.type || !file.type.startsWith('image/')) {
+        throw new Error('画像ファイルを選択してください');
+      }
+      if (file.size > MAX_BG_FILE_BYTES) {
+        throw new Error('画像サイズは 10MB 以下にしてください');
+      }
+      const rawUrl = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('画像の読み込みに失敗しました'));
+          el.src = rawUrl;
+        });
+        const scale = Math.min(1, MAX_BG_WIDTH / img.naturalWidth, MAX_BG_HEIGHT / img.naturalHeight);
+        const width = Math.max(1, Math.round(img.naturalWidth * scale));
+        const height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+        const blob = await new Promise((resolve, reject) => {
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error('画像の変換に失敗しました'))),
+            'image/jpeg',
+            0.9,
+          );
+        });
+        return URL.createObjectURL(blob);
+      } finally {
+        URL.revokeObjectURL(rawUrl);
+      }
+    }
+
     async function createBgProcessor(mode) {
       if (!bgSupported || mode === 'none') return null;
-      const mod = await loadTrackProcessors();
-      if (!mod) return null;
+      const res = await loadTrackProcessors();
+      if (res.status === 'unsupported') {
+        markBgUnsupported();
+        return null;
+      }
+      if (res.status === 'error') {
+        throw res.error || new Error('背景モジュールの読み込みに失敗しました');
+      }
+      const mod = res.mod;
       if (mode === 'blur') {
         return mod.BackgroundBlur(10);
       }
@@ -679,10 +743,12 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     }
 
     async function applyBgModeToActiveCamera(mode) {
-      if (!room || !camOn) return;
-      const camPub = room.localParticipant.getTrackPublication(Track.Source.Camera);
+      if (!room || !camOn) return true;
+      const targetRoom = room;
+      const targetSession = activeRoomSession;
+      const camPub = targetRoom.localParticipant.getTrackPublication(Track.Source.Camera);
       const videoTrack = camPub?.videoTrack;
-      if (!videoTrack) return;
+      if (!videoTrack) return true;
 
       bgBusy = true;
       $('bgSelect').disabled = true;
@@ -694,20 +760,29 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         } else {
           $('status').textContent = '背景を適用中...';
           const processor = await createBgProcessor(mode);
+          if (room !== targetRoom || activeRoomSession !== targetSession) return false;
           if (processor) {
             await videoTrack.setProcessor(processor);
           } else {
             await videoTrack.stopProcessor();
           }
         }
-        $('status').textContent = prevStatus;
+        if (room === targetRoom && activeRoomSession === targetSession) {
+          $('status').textContent = prevStatus;
+        }
+        return room === targetRoom && activeRoomSession === targetSession;
       } catch (e) {
         console.error('Background processor error:', e);
-        $('status').textContent = '背景の切替に失敗しました: ' + (e?.message || e);
+        if (room === targetRoom && activeRoomSession === targetSession) {
+          $('status').textContent = '背景の切替に失敗しました: ' + (e?.message || e);
+        }
+        return false;
       } finally {
-        bgBusy = false;
-        $('bgSelect').disabled = !bgSupported;
-        $('bgFileBtn').disabled = false;
+        if (activeRoomSession === targetSession) {
+          bgBusy = false;
+          $('bgSelect').disabled = !bgSupported;
+          $('bgFileBtn').disabled = false;
+        }
       }
     }
 
@@ -802,14 +877,23 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
             }
           }
         });
-        room.on(RoomEvent.Disconnected, () => {
+        const joinedRoom = room;
+        const joinedSession = ++activeRoomSession;
+        joinedRoom.on(RoomEvent.Disconnected, () => {
+          if (room !== joinedRoom || activeRoomSession !== joinedSession) return;
+          activeRoomSession++;
+          room = null;
           camOn = false;
           screenOn = false;
           micOn = true;
+          bgBusy = false;
           $('micBtn').textContent = 'マイク: ON';
           $('micBtn').className = 'secondary';
           $('camBtn').textContent = 'カメラ: OFF';
           $('camBtn').className = 'secondary';
+          $('camBtn').disabled = false;
+          $('bgSelect').disabled = !bgSupported;
+          $('bgFileBtn').disabled = false;
           $('screenBtn').textContent = '画面共有';
           $('screenBtn').className = 'secondary';
           $('status').textContent = '切断されました';
@@ -819,16 +903,16 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
           $('joinBtn').disabled = false;
         });
 
-        await room.connect(data.livekitUrl, data.token);
-        await room.localParticipant.setMicrophoneEnabled(true);
+        await joinedRoom.connect(data.livekitUrl, data.token);
+        await joinedRoom.localParticipant.setMicrophoneEnabled(true);
 
         $('joinCard').style.display = 'none';
         $('grid').style.display = 'grid';
         $('controls').style.display = 'flex';
         $('status').textContent = '参加中 (' + name + ')';
 
-        ensureTile(room.localParticipant.identity, name + ' (あなた)');
-        room.remoteParticipants.forEach((p) => ensureTile(p.identity, p.name || p.identity));
+        ensureTile(joinedRoom.localParticipant.identity, name + ' (あなた)');
+        joinedRoom.remoteParticipants.forEach((p) => ensureTile(p.identity, p.name || p.identity));
       } catch (e) {
         $('error').textContent = e.message;
         $('joinBtn').disabled = false;
@@ -845,6 +929,8 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
 
     $('camBtn').addEventListener('click', async () => {
       if (!room || bgBusy) return;
+      const targetRoom = room;
+      const targetSession = activeRoomSession;
       const nextCamOn = !camOn;
       $('camBtn').disabled = true;
       $('bgSelect').disabled = true;
@@ -853,39 +939,60 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         if (nextCamOn) {
           $('camBtn').textContent = bgMode === 'none' || !bgSupported ? 'カメラ起動中...' : 'カメラ起動中 (背景読込)...';
           const processor = await createBgProcessor(bgMode);
-          await room.localParticipant.setCameraEnabled(
+          if (room !== targetRoom || activeRoomSession !== targetSession) return;
+          await targetRoom.localParticipant.setCameraEnabled(
             true,
             processor ? { processor } : undefined,
           );
         } else {
-          await room.localParticipant.setCameraEnabled(false);
+          await targetRoom.localParticipant.setCameraEnabled(false);
         }
+        if (room !== targetRoom || activeRoomSession !== targetSession) return;
         camOn = nextCamOn;
       } catch (e) {
         console.error('Camera toggle failed:', e);
-        $('status').textContent = 'カメラ切替エラー: ' + (e?.message || e);
+        if (room === targetRoom && activeRoomSession === targetSession) {
+          const hint = nextCamOn && bgMode !== 'none'
+            ? '（背景なしで開始する場合は「背景: なし」を選択してください）'
+            : '';
+          $('status').textContent = 'カメラ切替エラー: ' + (e?.message || e) + hint;
+        }
       } finally {
-        $('camBtn').disabled = false;
-        $('bgSelect').disabled = !bgSupported;
-        $('bgFileBtn').disabled = false;
-        $('camBtn').textContent = camOn ? 'カメラ: ON' : 'カメラ: OFF';
-        $('camBtn').className = camOn ? 'active' : 'secondary';
+        if (room === targetRoom && activeRoomSession === targetSession) {
+          $('camBtn').disabled = false;
+          $('bgSelect').disabled = !bgSupported;
+          $('bgFileBtn').disabled = false;
+          $('camBtn').textContent = camOn ? 'カメラ: ON' : 'カメラ: OFF';
+          $('camBtn').className = camOn ? 'active' : 'secondary';
+        }
       }
     });
 
     $('bgSelect').addEventListener('change', async (ev) => {
+      if (bgBusy) {
+        $('bgSelect').value = bgMode;
+        return;
+      }
       const nextMode = ev.target.value;
       if (nextMode === 'custom' && !customBgUrl) {
         $('bgSelect').value = bgMode;
         $('bgFileInput').click();
         return;
       }
+      const prevMode = bgMode;
+      const targetSession = activeRoomSession;
       bgMode = nextMode;
       $('bgFileBtn').style.display = bgMode === 'custom' ? 'inline-block' : 'none';
-      await applyBgModeToActiveCamera(bgMode);
+      const ok = await applyBgModeToActiveCamera(bgMode);
+      if (!ok && activeRoomSession === targetSession) {
+        bgMode = prevMode;
+        $('bgSelect').value = prevMode;
+        $('bgFileBtn').style.display = prevMode === 'custom' ? 'inline-block' : 'none';
+      }
     });
 
     $('bgFileBtn').addEventListener('click', () => {
+      if (bgBusy) return;
       $('bgFileInput').click();
     });
 
@@ -893,14 +1000,41 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       const file = ev.target.files?.[0];
       $('bgFileInput').value = '';
       if (!file) return;
-      if (customBgUrl) {
-        URL.revokeObjectURL(customBgUrl);
+      const prevMode = bgMode;
+      const prevCustomUrl = customBgUrl;
+      const targetSession = activeRoomSession;
+      let nextUrl = null;
+      try {
+        nextUrl = await prepareCustomBgImage(file);
+      } catch (e) {
+        console.error('Failed to prepare custom background image:', e);
+        $('status').textContent = '背景画像エラー: ' + (e?.message || e);
+        $('bgSelect').value = prevMode;
+        $('bgFileBtn').style.display = prevMode === 'custom' ? 'inline-block' : 'none';
+        return;
       }
-      customBgUrl = URL.createObjectURL(file);
+      if (activeRoomSession !== targetSession) {
+        URL.revokeObjectURL(nextUrl);
+        return;
+      }
+      customBgUrl = nextUrl;
       bgMode = 'custom';
       $('bgSelect').value = 'custom';
       $('bgFileBtn').style.display = 'inline-block';
-      await applyBgModeToActiveCamera('custom');
+      const ok = await applyBgModeToActiveCamera('custom');
+      if (ok) {
+        if (prevCustomUrl) {
+          URL.revokeObjectURL(prevCustomUrl);
+        }
+      } else {
+        URL.revokeObjectURL(nextUrl);
+        if (activeRoomSession === targetSession) {
+          customBgUrl = prevCustomUrl;
+          bgMode = prevMode;
+          $('bgSelect').value = prevMode;
+          $('bgFileBtn').style.display = prevMode === 'custom' ? 'inline-block' : 'none';
+        }
+      }
     });
 
     $('screenBtn').addEventListener('click', async () => {
