@@ -95,10 +95,21 @@ export interface R2RecordingConfig {
   prefix: string;
 }
 
+export interface LeaderElectionConfig {
+  enabled: boolean;
+  leaseName: string;
+  namespace?: string;
+  identity?: string;
+  leaseDurationSeconds: number;
+  renewIntervalMs: number;
+}
+
 export interface AppConfig {
   adminPort: number;
+  publicHost: string;
   publicPort: number;
   publicBaseUrl: string;
+  leaderElection: LeaderElectionConfig;
   livekitUrl: string;
   livekitApiKey: string;
   livekitApiSecret: string;
@@ -228,8 +239,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   return {
     adminPort: parseIntEnv(env.ADMIN_PORT ?? env.PORT, 8080, 1),
+    publicHost: env.PUBLIC_HOST?.trim() || '127.0.0.1',
     publicPort: parseIntEnv(env.PUBLIC_PORT, 8081, 1),
     publicBaseUrl: (env.PUBLIC_BASE_URL?.trim() || 'https://ai-meet.reta.dev').replace(/\/+$/, ''),
+    leaderElection: {
+      enabled: parseBoolEnv(env.LEADER_ELECTION_ENABLED, false),
+      leaseName: env.LEADER_ELECTION_LEASE_NAME?.trim() || 'live-chat-agent-leader',
+      namespace: env.LEADER_ELECTION_NAMESPACE?.trim() || undefined,
+      identity: env.LEADER_ELECTION_IDENTITY?.trim() || env.POD_NAME?.trim() || undefined,
+      leaseDurationSeconds: parseIntEnv(env.LEADER_ELECTION_LEASE_DURATION_SECONDS, 10, 3),
+      renewIntervalMs: parseIntEnv(env.LEADER_ELECTION_RENEW_INTERVAL_MS, 3000, 500),
+    },
     livekitUrl,
     livekitApiKey,
     livekitApiSecret,
