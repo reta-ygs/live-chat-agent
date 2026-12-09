@@ -67,6 +67,10 @@ interface ManagedRoom {
   customPrompt?: string;
   enableScreenVision: boolean;
   agent: LiveKitAgentSession | null;
+  pendingAgent: LiveKitAgentSession | null;
+  pendingJoin: Promise<RoomSummary> | null;
+  joinCancelled: boolean;
+  deleting: boolean;
   activeRecording: RecordingInfo | null;
   recordings: RecordingInfo[];
   lastError?: string;
@@ -76,6 +80,9 @@ export class RoomManager {
   private readonly config: AppConfig;
   private readonly recorder: RecordingService;
   private readonly rooms = new Map<string, ManagedRoom>();
+  private readonly inFlightCreations = new Set<Promise<unknown>>();
+  private readonly inFlightDeletions = new Set<Promise<void>>();
+  private stoppingCount = 0;
 
   constructor(config: AppConfig) {
     this.config = config;
@@ -112,6 +119,9 @@ export class RoomManager {
   }
 
   async createRoom(req: CreateRoomRequest): Promise<RoomSummary> {
+    if (this.stoppingCount > 0) {
+      throw new Error('RoomManager is shutting down.');
+    }
     if (!this.isLiveKitConfigured()) {
       throw new Error('LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET must be configured.');
     }
@@ -144,17 +154,41 @@ export class RoomManager {
       customPrompt: req.customPrompt?.trim() || undefined,
       enableScreenVision: Boolean(req.enableScreenVision),
       agent: null,
+      pendingAgent: null,
+      pendingJoin: null,
+      joinCancelled: false,
+      deleting: false,
       activeRecording: null,
       recordings: [],
     };
 
     this.rooms.set(id, managed);
 
-    if (req.autoJoinAgent !== false) {
-      await this.joinAgent(id);
-    }
+    const startupPromise = (async (): Promise<RoomSummary> => {
+      try {
+        if (req.autoJoinAgent !== false) {
+          await this.joinAgent(id);
+        }
+        return this.toSummary(managed);
+      } catch (err) {
+        try {
+          await this.deleteRoom(id);
+        } catch (cleanupErr) {
+          console.error('[RoomManager] Rollback cleanup failed during createRoom:', cleanupErr);
+        }
+        if (this.rooms.get(id) === managed) {
+          this.rooms.delete(id);
+        }
+        throw err;
+      }
+    })();
 
-    return this.toSummary(managed);
+    const tracked = startupPromise.finally(() => {
+      this.inFlightCreations.delete(tracked);
+    });
+    this.inFlightCreations.add(tracked);
+
+    return await tracked;
   }
 
   async issueParticipantToken(
@@ -190,75 +224,178 @@ export class RoomManager {
 
   async joinAgent(id: string): Promise<RoomSummary> {
     const room = this.rooms.get(id);
-    if (!room) throw new Error('Room not found.');
+    if (!room || room.deleting) throw new Error('Room not found.');
     if (room.agent) return this.toSummary(room);
+    if (room.pendingJoin) return await room.pendingJoin;
 
     const apiKey = getApiKeyForProvider(room.provider, this.config);
     if (!apiKey) {
       throw new Error(`API key for provider "${room.provider}" is not configured.`);
     }
 
-    const at = new AccessToken(this.config.livekitApiKey, this.config.livekitApiSecret, {
-      identity: `ai-agent-${room.id}`,
-      name: room.botName,
-      ttl: '6h',
-    });
-    at.addGrant({
-      room: room.roomName,
-      roomJoin: true,
-      canPublish: true,
-      canSubscribe: true,
-    });
-    const token = await at.toJwt();
+    room.joinCancelled = false;
 
+    let joinPromise!: Promise<RoomSummary>;
+    joinPromise = this.runAgentJoin(id, room, apiKey).finally(() => {
+      if (room.pendingJoin === joinPromise) {
+        room.pendingJoin = null;
+      }
+    });
+    room.pendingJoin = joinPromise;
+    return await joinPromise;
+  }
+
+  private async runAgentJoin(
+    id: string,
+    room: ManagedRoom,
+    apiKey: string,
+  ): Promise<RoomSummary> {
     let agentSession: LiveKitAgentSession | null = null;
-    const provider = createRealtimeProvider(room.provider, {
-      apiKey,
-      model: room.model,
-      voice: room.voice,
-      systemInstruction: buildSystemInstruction(room.mode, room.customPrompt),
-      allowInterruption: this.config.allowInterruption,
-      silenceDurationMs: this.config.silenceDurationMs,
-      prefixPaddingMs: this.config.prefixPaddingMs,
-      onAudio: (pcm24k) => {
-        agentSession?.enqueuePcm24k(pcm24k);
-      },
-      onInterrupted: () => {
-        agentSession?.interruptPlayback();
-      },
-      onError: (err) => {
-        room.lastError = err instanceof Error ? err.message : String(err);
-      },
-      onClose: (reason) => {
-        room.lastError = `AI provider closed: ${reason}`;
-        void this.leaveAgent(id);
-      },
-    });
+    try {
+      const at = new AccessToken(this.config.livekitApiKey, this.config.livekitApiSecret, {
+        identity: `ai-agent-${room.id}`,
+        name: room.botName,
+        ttl: '6h',
+      });
+      at.addGrant({
+        room: room.roomName,
+        roomJoin: true,
+        canPublish: true,
+        canSubscribe: true,
+      });
+      const token = await at.toJwt();
 
-    agentSession = new LiveKitAgentSession({
-      livekitUrl: this.config.livekitUrl,
-      token,
-      provider,
-      enableScreenVision: room.enableScreenVision,
-      screenVisionIntervalMs: this.config.screenVisionIntervalMs,
-      onDisconnected: (reason) => {
-        room.lastError = `LiveKit disconnected: ${reason}`;
-        room.agent = null;
-      },
-    });
+      if (this.rooms.get(id) !== room || room.deleting) {
+        throw new Error('Room not found.');
+      }
+      if (room.joinCancelled) {
+        throw new Error('Agent join was cancelled.');
+      }
 
-    room.lastError = undefined;
-    await agentSession.start();
-    room.agent = agentSession;
-    return this.toSummary(room);
+      const provider = createRealtimeProvider(room.provider, {
+        apiKey,
+        model: room.model,
+        voice: room.voice,
+        systemInstruction: buildSystemInstruction(room.mode, room.customPrompt),
+        allowInterruption: this.config.allowInterruption,
+        silenceDurationMs: this.config.silenceDurationMs,
+        prefixPaddingMs: this.config.prefixPaddingMs,
+        onAudio: (pcm24k) => {
+          agentSession?.enqueuePcm24k(pcm24k);
+        },
+        onInterrupted: () => {
+          agentSession?.interruptPlayback();
+        },
+        onError: (err) => {
+          if (
+            this.rooms.get(id) === room &&
+            (room.agent === agentSession || room.pendingAgent === agentSession)
+          ) {
+            room.lastError = err instanceof Error ? err.message : String(err);
+          }
+        },
+        onClose: (reason) => {
+          const isCurrentRoom = this.rooms.get(id) === room;
+          if (isCurrentRoom && room.agent === agentSession) {
+            room.lastError = `AI provider closed: ${reason}`;
+            void this.leaveAgent(id).catch(() => {});
+          } else if (isCurrentRoom && room.pendingAgent === agentSession) {
+            room.lastError = `AI provider closed: ${reason}`;
+            void agentSession?.stop().catch(() => {});
+          } else {
+            void agentSession?.stop().catch(() => {});
+          }
+        },
+      });
+
+      agentSession = new LiveKitAgentSession({
+        livekitUrl: this.config.livekitUrl,
+        token,
+        provider,
+        enableScreenVision: room.enableScreenVision,
+        screenVisionIntervalMs: this.config.screenVisionIntervalMs,
+        onDisconnected: (reason) => {
+          if (
+            this.rooms.get(id) === room &&
+            (room.agent === agentSession || room.pendingAgent === agentSession)
+          ) {
+            room.lastError = `LiveKit disconnected: ${reason}`;
+            if (room.agent === agentSession) {
+              room.agent = null;
+            }
+          }
+        },
+      });
+
+      room.pendingAgent = agentSession;
+      room.lastError = undefined;
+
+      try {
+        await agentSession.start();
+      } catch (err) {
+        try {
+          await agentSession.stop();
+        } catch (stopErr) {
+          console.error('[RoomManager] Failed to stop agent after startup error:', stopErr);
+        }
+        throw err;
+      }
+
+      if (this.rooms.get(id) !== room || room.deleting) {
+        try {
+          await agentSession.stop();
+        } catch (stopErr) {
+          console.error('[RoomManager] Failed to stop agent after room removal:', stopErr);
+        }
+        throw new Error('Room not found.');
+      }
+
+      if (room.joinCancelled || room.pendingAgent !== agentSession) {
+        try {
+          await agentSession.stop();
+        } catch (stopErr) {
+          console.error('[RoomManager] Failed to stop cancelled agent:', stopErr);
+        }
+        throw new Error('Agent join was cancelled.');
+      }
+
+      room.agent = agentSession;
+      room.pendingAgent = null;
+      return this.toSummary(room);
+    } finally {
+      if (agentSession && room.pendingAgent === agentSession) {
+        room.pendingAgent = null;
+      }
+    }
   }
 
   async leaveAgent(id: string): Promise<RoomSummary> {
     const room = this.rooms.get(id);
     if (!room) throw new Error('Room not found.');
+    room.joinCancelled = true;
     const agent = room.agent;
     room.agent = null;
-    await agent?.stop().catch(() => {});
+    const pendingAgent = room.pendingAgent;
+    room.pendingAgent = null;
+    const pendingJoin = room.pendingJoin;
+
+    if (agent) {
+      try {
+        await agent.stop();
+      } catch (err) {
+        console.error('[RoomManager] Failed to stop active agent:', err);
+      }
+    }
+    if (pendingAgent && pendingAgent !== agent) {
+      try {
+        await pendingAgent.stop();
+      } catch (err) {
+        console.error('[RoomManager] Failed to stop pending agent:', err);
+      }
+    }
+    if (pendingJoin) {
+      await pendingJoin.catch(() => {});
+    }
     return this.toSummary(room);
   }
 
@@ -325,19 +462,76 @@ export class RoomManager {
   async deleteRoom(id: string): Promise<void> {
     const room = this.rooms.get(id);
     if (!room) return;
-    if (room.activeRecording) {
-      await this.stopRecording(id).catch(() => {});
+    room.deleting = true;
+    room.joinCancelled = true;
+    if (this.rooms.get(id) === room) {
+      this.rooms.delete(id);
     }
-    if (room.agent) {
-      await room.agent.stop().catch(() => {});
+
+    const deletePromise = (async () => {
+      if (room.activeRecording) {
+        const rec = room.activeRecording;
+        room.activeRecording = null;
+        try {
+          await this.recorder.stopRecording(rec.egressId);
+          rec.status = 'stopped';
+          rec.stoppedAt = new Date().toISOString();
+        } catch (err) {
+          console.error('[RoomManager] Failed to stop recording during room deletion:', err);
+        }
+      }
+      const agent = room.agent;
       room.agent = null;
-    }
-    this.rooms.delete(id);
+      const pendingAgent = room.pendingAgent;
+      room.pendingAgent = null;
+      const pendingJoin = room.pendingJoin;
+
+      if (agent) {
+        try {
+          await agent.stop();
+        } catch (err) {
+          console.error('[RoomManager] Failed to stop active agent during room deletion:', err);
+        }
+      }
+      if (pendingAgent && pendingAgent !== agent) {
+        try {
+          await pendingAgent.stop();
+        } catch (err) {
+          console.error('[RoomManager] Failed to stop pending agent during room deletion:', err);
+        }
+      }
+      if (pendingJoin) {
+        await pendingJoin.catch(() => {});
+      }
+    })();
+
+    const tracked = deletePromise.finally(() => {
+      this.inFlightDeletions.delete(tracked);
+    });
+    this.inFlightDeletions.add(tracked);
+    await tracked;
   }
 
   async stopAll(): Promise<void> {
-    for (const id of Array.from(this.rooms.keys())) {
-      await this.deleteRoom(id);
+    this.stoppingCount += 1;
+    try {
+      while (
+        this.rooms.size > 0 ||
+        this.inFlightCreations.size > 0 ||
+        this.inFlightDeletions.size > 0
+      ) {
+        for (const id of Array.from(this.rooms.keys())) {
+          await this.deleteRoom(id);
+        }
+        if (this.inFlightCreations.size > 0) {
+          await Promise.allSettled(Array.from(this.inFlightCreations));
+        }
+        if (this.inFlightDeletions.size > 0) {
+          await Promise.allSettled(Array.from(this.inFlightDeletions));
+        }
+      }
+    } finally {
+      this.stoppingCount -= 1;
     }
   }
 

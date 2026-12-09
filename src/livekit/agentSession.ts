@@ -35,7 +35,8 @@ export interface LiveKitAgentSessionOptions {
 export class LiveKitAgentSession {
   private readonly options: LiveKitAgentSessionOptions;
   private readonly room = new Room();
-  private readonly audioSource = new AudioSource(OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS);
+  private audioSource: AudioSource | null = null;
+  private localTrack: LocalAudioTrack | null = null;
   private readonly pcmQueue: Buffer[] = [];
 
   private pendingChunk: Buffer = Buffer.alloc(0);
@@ -43,6 +44,8 @@ export class LiveKitAgentSession {
   private muted = false;
   private screenVisionEnabled: boolean;
   private closed = false;
+  private cleanupPromise: Promise<void> | null = null;
+  private abortStartup: ((err: Error) => void) | null = null;
   private lastVisionFrameAt = 0;
 
   constructor(options: LiveKitAgentSessionOptions) {
@@ -52,6 +55,13 @@ export class LiveKitAgentSession {
 
   async start(): Promise<void> {
     this.closed = false;
+    this.cleanupPromise = null;
+
+    const startupAbortPromise = new Promise<never>((_, reject) => {
+      this.abortStartup = reject;
+    });
+    // Prevent unhandled rejection if stop() triggers abort while no race is awaiting it.
+    startupAbortPromise.catch(() => {});
 
     this.room.on(
       RoomEvent.TrackSubscribed,
@@ -79,23 +89,73 @@ export class LiveKitAgentSession {
       if (!this.closed) {
         this.closed = true;
         this.options.onDisconnected?.(String(reason ?? 'disconnected'));
+        void this.cleanupResources();
       }
     });
 
-    await this.options.provider.connect();
-    await this.room.connect(this.options.livekitUrl, this.options.token, {
-      autoSubscribe: true,
-      dynacast: true,
-    });
+    try {
+      const providerConnect = this.options.provider.connect();
+      providerConnect
+        .then(() => {
+          if (this.closed) {
+            try {
+              this.options.provider.close();
+            } catch (closeErr) {
+              console.error('[LiveKit] Failed to close provider after late connect:', closeErr);
+            }
+          }
+        })
+        .catch(() => {});
+      await Promise.race([providerConnect, startupAbortPromise]);
+      if (this.closed) {
+        try {
+          this.options.provider.close();
+        } catch (closeErr) {
+          console.error('[LiveKit] Failed to close provider after startup cancellation:', closeErr);
+        }
+        throw new Error('LiveKit agent session was closed during startup.');
+      }
 
-    const localTrack = LocalAudioTrack.createAudioTrack('ai-voice', this.audioSource);
-    const publishOptions = new TrackPublishOptions({
-      source: TrackSource.SOURCE_MICROPHONE,
-    });
-    await this.room.localParticipant?.publishTrack(localTrack, publishOptions);
+      const roomConnect = this.room.connect(this.options.livekitUrl, this.options.token, {
+        autoSubscribe: true,
+        dynacast: true,
+      });
+      roomConnect
+        .then(() => {
+          if (this.closed) {
+            void this.disconnectRoomWithRetry();
+          }
+        })
+        .catch(() => {});
+      await Promise.race([roomConnect, startupAbortPromise]);
+      if (this.closed) {
+        await this.disconnectRoomWithRetry();
+        throw new Error('LiveKit agent session was closed during startup.');
+      }
 
-    this.startPlaybackLoop();
-    console.log(`[LiveKit] AI Agent joined room "${this.room.name}"`);
+      this.audioSource = new AudioSource(OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS);
+      const localTrack = LocalAudioTrack.createAudioTrack('ai-voice', this.audioSource);
+      this.localTrack = localTrack;
+      const publishOptions = new TrackPublishOptions({
+        source: TrackSource.SOURCE_MICROPHONE,
+      });
+      const publishPromise = this.room.localParticipant?.publishTrack(localTrack, publishOptions);
+      if (publishPromise) {
+        publishPromise.catch(() => {});
+        await Promise.race([publishPromise, startupAbortPromise]);
+      }
+      if (this.closed) {
+        throw new Error('LiveKit agent session was closed during startup.');
+      }
+
+      this.startPlaybackLoop();
+      console.log(`[LiveKit] AI Agent joined room "${this.room.name}"`);
+    } catch (err) {
+      await this.stop().catch(() => {});
+      throw err;
+    } finally {
+      this.abortStartup = null;
+    }
   }
 
   enqueuePcm24k(pcm24kMono: Buffer): void {
@@ -156,8 +216,11 @@ export class LiveKitAgentSession {
         int16[i] = slice.readInt16LE(i * 2);
       }
 
+      const audioSource = this.audioSource;
+      if (!audioSource) return;
+
       const frame = new AudioFrame(int16, OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS, SAMPLES_PER_FRAME);
-      void this.audioSource.captureFrame(frame).catch(() => {});
+      void audioSource.captureFrame(frame).catch(() => {});
     }, FRAME_MS);
   }
 
@@ -221,19 +284,69 @@ export class LiveKitAgentSession {
   }
 
   async stop(): Promise<void> {
-    if (this.closed) return;
     this.closed = true;
+    const abort = this.abortStartup;
+    this.abortStartup = null;
+    if (abort) {
+      abort(new Error('LiveKit agent session was closed during startup.'));
+    }
+    await this.cleanupResources();
+  }
 
-    if (this.playbackTimer) {
-      clearInterval(this.playbackTimer);
-      this.playbackTimer = null;
+  private async disconnectRoomWithRetry(): Promise<void> {
+    const maxAttempts = 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await this.room.disconnect();
+        return;
+      } catch (err) {
+        console.error(
+          `[LiveKit] Failed to disconnect room during cleanup (attempt ${attempt}/${maxAttempts}):`,
+          err,
+        );
+      }
     }
-    this.interruptPlayback();
-    this.options.provider.close();
-    try {
-      await this.room.disconnect();
-    } catch {
-      // ignore
+  }
+
+  private cleanupResources(): Promise<void> {
+    if (!this.cleanupPromise) {
+      this.cleanupPromise = (async () => {
+        if (this.playbackTimer) {
+          clearInterval(this.playbackTimer);
+          this.playbackTimer = null;
+        }
+        this.interruptPlayback();
+        try {
+          this.options.provider.close();
+        } catch (err) {
+          console.error('[LiveKit] Failed to close AI provider during cleanup:', err);
+        }
+        try {
+          this.room.removeAllListeners();
+        } catch (err) {
+          console.error('[LiveKit] Failed to remove room listeners during cleanup:', err);
+        }
+        await this.disconnectRoomWithRetry();
+        const localTrack = this.localTrack;
+        this.localTrack = null;
+        if (localTrack) {
+          try {
+            await localTrack.close(false);
+          } catch (err) {
+            console.error('[LiveKit] Failed to close local audio track during cleanup:', err);
+          }
+        }
+        const audioSource = this.audioSource;
+        this.audioSource = null;
+        if (audioSource) {
+          try {
+            await audioSource.close();
+          } catch (err) {
+            console.error('[LiveKit] Failed to close audio source during cleanup:', err);
+          }
+        }
+      })();
     }
+    return this.cleanupPromise;
   }
 }

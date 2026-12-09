@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { RoomManager } from '../src/roomManager.js';
 import { createAdminApp, createPublicApp } from '../src/server.js';
@@ -65,6 +65,32 @@ describe('Admin & Public Hono servers', () => {
     // Public app must NOT expose admin API
     const adminLeak = await publicApp.request('/api/rooms');
     expect(adminLeak.status).toBe(404);
+  });
+
+  it('returns 400 and leaves no orphaned room when automatic agent startup rejects', async () => {
+    const beforeCount = rooms.listRooms().length;
+    const joinSpy = vi
+      .spyOn(rooms, 'joinAgent')
+      .mockRejectedValueOnce(new Error('Gemini setup failed'));
+
+    try {
+      const createRes = await adminApp.request('/api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '失敗する会議' }),
+      });
+
+      expect(createRes.status).toBe(400);
+      expect(await createRes.json()).toEqual({ error: 'Gemini setup failed' });
+      expect(joinSpy).toHaveBeenCalledTimes(1);
+      expect(rooms.listRooms()).toHaveLength(beforeCount);
+
+      const listRes = await adminApp.request('/api/rooms');
+      const listBody = (await listRes.json()) as { rooms: Array<{ title: string }> };
+      expect(listBody.rooms.some((r) => r.title === '失敗する会議')).toBe(false);
+    } finally {
+      joinSpy.mockRestore();
+    }
   });
 
   it('returns 404 for unknown room on public app', async () => {
