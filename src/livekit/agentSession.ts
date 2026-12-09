@@ -35,7 +35,8 @@ export interface LiveKitAgentSessionOptions {
 export class LiveKitAgentSession {
   private readonly options: LiveKitAgentSessionOptions;
   private readonly room = new Room();
-  private readonly audioSource = new AudioSource(OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS);
+  private audioSource: AudioSource | null = null;
+  private localTrack: LocalAudioTrack | null = null;
   private readonly pcmQueue: Buffer[] = [];
 
   private pendingChunk: Buffer = Buffer.alloc(0);
@@ -43,6 +44,7 @@ export class LiveKitAgentSession {
   private muted = false;
   private screenVisionEnabled: boolean;
   private closed = false;
+  private cleanupPromise: Promise<void> | null = null;
   private lastVisionFrameAt = 0;
 
   constructor(options: LiveKitAgentSessionOptions) {
@@ -52,6 +54,7 @@ export class LiveKitAgentSession {
 
   async start(): Promise<void> {
     this.closed = false;
+    this.cleanupPromise = null;
 
     this.room.on(
       RoomEvent.TrackSubscribed,
@@ -79,23 +82,51 @@ export class LiveKitAgentSession {
       if (!this.closed) {
         this.closed = true;
         this.options.onDisconnected?.(String(reason ?? 'disconnected'));
+        void this.cleanupResources();
       }
     });
 
-    await this.options.provider.connect();
-    await this.room.connect(this.options.livekitUrl, this.options.token, {
-      autoSubscribe: true,
-      dynacast: true,
-    });
+    try {
+      await this.options.provider.connect();
+      if (this.closed) {
+        try {
+          this.options.provider.close();
+        } catch {
+          // ignore
+        }
+        throw new Error('LiveKit agent session was closed during startup.');
+      }
 
-    const localTrack = LocalAudioTrack.createAudioTrack('ai-voice', this.audioSource);
-    const publishOptions = new TrackPublishOptions({
-      source: TrackSource.SOURCE_MICROPHONE,
-    });
-    await this.room.localParticipant?.publishTrack(localTrack, publishOptions);
+      await this.room.connect(this.options.livekitUrl, this.options.token, {
+        autoSubscribe: true,
+        dynacast: true,
+      });
+      if (this.closed) {
+        try {
+          await this.room.disconnect();
+        } catch {
+          // ignore
+        }
+        throw new Error('LiveKit agent session was closed during startup.');
+      }
 
-    this.startPlaybackLoop();
-    console.log(`[LiveKit] AI Agent joined room "${this.room.name}"`);
+      this.audioSource = new AudioSource(OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS);
+      const localTrack = LocalAudioTrack.createAudioTrack('ai-voice', this.audioSource);
+      this.localTrack = localTrack;
+      const publishOptions = new TrackPublishOptions({
+        source: TrackSource.SOURCE_MICROPHONE,
+      });
+      await this.room.localParticipant?.publishTrack(localTrack, publishOptions);
+      if (this.closed) {
+        throw new Error('LiveKit agent session was closed during startup.');
+      }
+
+      this.startPlaybackLoop();
+      console.log(`[LiveKit] AI Agent joined room "${this.room.name}"`);
+    } catch (err) {
+      await this.stop().catch(() => {});
+      throw err;
+    }
   }
 
   enqueuePcm24k(pcm24kMono: Buffer): void {
@@ -156,8 +187,11 @@ export class LiveKitAgentSession {
         int16[i] = slice.readInt16LE(i * 2);
       }
 
+      const audioSource = this.audioSource;
+      if (!audioSource) return;
+
       const frame = new AudioFrame(int16, OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS, SAMPLES_PER_FRAME);
-      void this.audioSource.captureFrame(frame).catch(() => {});
+      void audioSource.captureFrame(frame).catch(() => {});
     }, FRAME_MS);
   }
 
@@ -221,19 +255,53 @@ export class LiveKitAgentSession {
   }
 
   async stop(): Promise<void> {
-    if (this.closed) return;
     this.closed = true;
+    await this.cleanupResources();
+  }
 
-    if (this.playbackTimer) {
-      clearInterval(this.playbackTimer);
-      this.playbackTimer = null;
+  private cleanupResources(): Promise<void> {
+    if (!this.cleanupPromise) {
+      this.cleanupPromise = (async () => {
+        if (this.playbackTimer) {
+          clearInterval(this.playbackTimer);
+          this.playbackTimer = null;
+        }
+        this.interruptPlayback();
+        try {
+          this.options.provider.close();
+        } catch {
+          // ignore
+        }
+        try {
+          this.room.removeAllListeners();
+        } catch {
+          // ignore
+        }
+        try {
+          await this.room.disconnect();
+        } catch {
+          // ignore
+        }
+        const localTrack = this.localTrack;
+        this.localTrack = null;
+        if (localTrack) {
+          try {
+            await localTrack.close(false);
+          } catch {
+            // ignore
+          }
+        }
+        const audioSource = this.audioSource;
+        this.audioSource = null;
+        if (audioSource) {
+          try {
+            await audioSource.close();
+          } catch {
+            // ignore
+          }
+        }
+      })();
     }
-    this.interruptPlayback();
-    this.options.provider.close();
-    try {
-      await this.room.disconnect();
-    } catch {
-      // ignore
-    }
+    return this.cleanupPromise;
   }
 }

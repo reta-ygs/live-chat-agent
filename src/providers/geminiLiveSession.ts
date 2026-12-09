@@ -29,61 +29,83 @@ export class GeminiLiveSession implements RealtimeProvider {
 
   async connect(): Promise<void> {
     this.closed = false;
+    let connected = false;
 
-    this.session = await this.ai.live.connect({
-      model: this.options.model,
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: this.options.voice,
+    try {
+      const session = await this.ai.live.connect({
+        model: this.options.model,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: this.options.voice,
+              },
+            },
+          },
+          systemInstruction: {
+            parts: [{ text: this.options.systemInstruction }],
+          },
+          realtimeInputConfig: {
+            activityHandling: this.options.allowInterruption
+              ? ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
+              : ActivityHandling.NO_INTERRUPTION,
+            automaticActivityDetection: {
+              disabled: false,
+              startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+              prefixPaddingMs: this.options.prefixPaddingMs,
+              silenceDurationMs: this.options.silenceDurationMs,
             },
           },
         },
-        systemInstruction: {
-          parts: [{ text: this.options.systemInstruction }],
-        },
-        realtimeInputConfig: {
-          activityHandling: this.options.allowInterruption
-            ? ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
-            : ActivityHandling.NO_INTERRUPTION,
-          automaticActivityDetection: {
-            disabled: false,
-            startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-            endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-            prefixPaddingMs: this.options.prefixPaddingMs,
-            silenceDurationMs: this.options.silenceDurationMs,
+        callbacks: {
+          onopen: () => {
+            console.log(
+              `[Gemini] Connected (model=${this.options.model}, voice=${this.options.voice}, interrupt=${this.options.allowInterruption})`,
+            );
+          },
+          onmessage: (message: LiveServerMessage) => {
+            this.handleMessage(message);
+          },
+          onerror: (event: ErrorEvent) => {
+            console.error('[Gemini] Live session error:', event.message ?? event);
+            this.options.onError?.(event);
+          },
+          onclose: (event: CloseEvent) => {
+            const reason = `code=${event.code} reason=${event.reason || 'none'}`;
+            console.log(`[Gemini] Live session closed (${reason})`);
+            this.session = null;
+            if (!this.closed) {
+              this.closed = true;
+              if (connected) {
+                this.options.onClose?.(reason);
+              }
+            }
           },
         },
-      },
-      callbacks: {
-        onopen: () => {
-          console.log(
-            `[Gemini] Connected (model=${this.options.model}, voice=${this.options.voice}, interrupt=${this.options.allowInterruption})`,
-          );
-        },
-        onmessage: (message: LiveServerMessage) => {
-          this.handleMessage(message);
-        },
-        onerror: (event: ErrorEvent) => {
-          console.error('[Gemini] Live session error:', event.message ?? event);
-          this.options.onError?.(event);
-        },
-        onclose: (event: CloseEvent) => {
-          const reason = `code=${event.code} reason=${event.reason || 'none'}`;
-          console.log(`[Gemini] Live session closed (${reason})`);
-          this.session = null;
-          if (!this.closed) {
-            this.closed = true;
-            this.options.onClose?.(reason);
-          }
-        },
-      },
-    });
+      });
+
+      if (this.closed) {
+        try {
+          session.close();
+        } catch {
+          // ignore close errors
+        }
+        throw new Error('Gemini Live session closed before setup completed.');
+      }
+
+      this.session = session;
+      connected = true;
+    } catch (err) {
+      this.closed = true;
+      this.session = null;
+      throw err;
+    }
   }
 
   private handleMessage(message: LiveServerMessage): void {
+    if (this.closed) return;
     const serverContent = message.serverContent;
     if (!serverContent) return;
 

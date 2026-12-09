@@ -150,11 +150,22 @@ export class RoomManager {
 
     this.rooms.set(id, managed);
 
-    if (req.autoJoinAgent !== false) {
-      await this.joinAgent(id);
+    try {
+      if (req.autoJoinAgent !== false) {
+        await this.joinAgent(id);
+      }
+      return this.toSummary(managed);
+    } catch (err) {
+      try {
+        await this.deleteRoom(id);
+      } catch {
+        // ignore rollback cleanup errors so the original startup error is preserved
+      }
+      if (this.rooms.get(id) === managed) {
+        this.rooms.delete(id);
+      }
+      throw err;
     }
-
-    return this.toSummary(managed);
   }
 
   async issueParticipantToken(
@@ -231,7 +242,11 @@ export class RoomManager {
       },
       onClose: (reason) => {
         room.lastError = `AI provider closed: ${reason}`;
-        void this.leaveAgent(id);
+        if (this.rooms.get(id) === room && room.agent === agentSession) {
+          void this.leaveAgent(id).catch(() => {});
+        } else {
+          void agentSession?.stop().catch(() => {});
+        }
       },
     });
 
@@ -243,12 +258,42 @@ export class RoomManager {
       screenVisionIntervalMs: this.config.screenVisionIntervalMs,
       onDisconnected: (reason) => {
         room.lastError = `LiveKit disconnected: ${reason}`;
-        room.agent = null;
+        if (room.agent === agentSession) {
+          room.agent = null;
+        }
       },
     });
 
     room.lastError = undefined;
-    await agentSession.start();
+    try {
+      await agentSession.start();
+    } catch (err) {
+      try {
+        await agentSession.stop();
+      } catch {
+        // ignore cleanup errors so the original startup error is preserved
+      }
+      throw err;
+    }
+
+    if (this.rooms.get(id) !== room) {
+      try {
+        await agentSession.stop();
+      } catch {
+        // ignore cleanup errors
+      }
+      throw new Error('Room not found.');
+    }
+
+    if (room.agent) {
+      try {
+        await agentSession.stop();
+      } catch {
+        // ignore cleanup errors
+      }
+      return this.toSummary(room);
+    }
+
     room.agent = agentSession;
     return this.toSummary(room);
   }
@@ -258,7 +303,13 @@ export class RoomManager {
     if (!room) throw new Error('Room not found.');
     const agent = room.agent;
     room.agent = null;
-    await agent?.stop().catch(() => {});
+    if (agent) {
+      try {
+        await agent.stop();
+      } catch {
+        // ignore stop errors
+      }
+    }
     return this.toSummary(room);
   }
 
@@ -325,14 +376,28 @@ export class RoomManager {
   async deleteRoom(id: string): Promise<void> {
     const room = this.rooms.get(id);
     if (!room) return;
-    if (room.activeRecording) {
-      await this.stopRecording(id).catch(() => {});
+    try {
+      if (room.activeRecording) {
+        try {
+          await this.stopRecording(id);
+        } catch {
+          // ignore recording stop errors
+        }
+      }
+      if (room.agent) {
+        const agent = room.agent;
+        room.agent = null;
+        try {
+          await agent.stop();
+        } catch {
+          // ignore agent stop errors
+        }
+      }
+    } finally {
+      if (this.rooms.get(id) === room) {
+        this.rooms.delete(id);
+      }
     }
-    if (room.agent) {
-      await room.agent.stop().catch(() => {});
-      room.agent = null;
-    }
-    this.rooms.delete(id);
   }
 
   async stopAll(): Promise<void> {
