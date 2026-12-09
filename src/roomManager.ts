@@ -70,6 +70,7 @@ interface ManagedRoom {
   pendingAgent: LiveKitAgentSession | null;
   pendingJoin: Promise<RoomSummary> | null;
   joinCancelled: boolean;
+  deleting: boolean;
   activeRecording: RecordingInfo | null;
   recordings: RecordingInfo[];
   lastError?: string;
@@ -80,6 +81,7 @@ export class RoomManager {
   private readonly recorder: RecordingService;
   private readonly rooms = new Map<string, ManagedRoom>();
   private readonly inFlightCreations = new Set<Promise<unknown>>();
+  private readonly inFlightDeletions = new Set<Promise<void>>();
   private stoppingCount = 0;
 
   constructor(config: AppConfig) {
@@ -155,6 +157,7 @@ export class RoomManager {
       pendingAgent: null,
       pendingJoin: null,
       joinCancelled: false,
+      deleting: false,
       activeRecording: null,
       recordings: [],
     };
@@ -221,7 +224,7 @@ export class RoomManager {
 
   async joinAgent(id: string): Promise<RoomSummary> {
     const room = this.rooms.get(id);
-    if (!room) throw new Error('Room not found.');
+    if (!room || room.deleting) throw new Error('Room not found.');
     if (room.agent) return this.toSummary(room);
     if (room.pendingJoin) return await room.pendingJoin;
 
@@ -262,7 +265,7 @@ export class RoomManager {
       });
       const token = await at.toJwt();
 
-      if (this.rooms.get(id) !== room) {
+      if (this.rooms.get(id) !== room || room.deleting) {
         throw new Error('Room not found.');
       }
       if (room.joinCancelled) {
@@ -338,7 +341,7 @@ export class RoomManager {
         throw err;
       }
 
-      if (this.rooms.get(id) !== room) {
+      if (this.rooms.get(id) !== room || room.deleting) {
         try {
           await agentSession.stop();
         } catch (stopErr) {
@@ -459,17 +462,23 @@ export class RoomManager {
   async deleteRoom(id: string): Promise<void> {
     const room = this.rooms.get(id);
     if (!room) return;
+    room.deleting = true;
     room.joinCancelled = true;
-    try {
+    if (this.rooms.get(id) === room) {
+      this.rooms.delete(id);
+    }
+
+    const deletePromise = (async () => {
       if (room.activeRecording) {
+        const rec = room.activeRecording;
+        room.activeRecording = null;
         try {
-          await this.stopRecording(id);
+          await this.recorder.stopRecording(rec.egressId);
+          rec.status = 'stopped';
+          rec.stoppedAt = new Date().toISOString();
         } catch (err) {
           console.error('[RoomManager] Failed to stop recording during room deletion:', err);
         }
-      }
-      if (this.rooms.get(id) === room) {
-        this.rooms.delete(id);
       }
       const agent = room.agent;
       room.agent = null;
@@ -494,22 +503,31 @@ export class RoomManager {
       if (pendingJoin) {
         await pendingJoin.catch(() => {});
       }
-    } finally {
-      if (this.rooms.get(id) === room) {
-        this.rooms.delete(id);
-      }
-    }
+    })();
+
+    const tracked = deletePromise.finally(() => {
+      this.inFlightDeletions.delete(tracked);
+    });
+    this.inFlightDeletions.add(tracked);
+    await tracked;
   }
 
   async stopAll(): Promise<void> {
     this.stoppingCount += 1;
     try {
-      while (this.rooms.size > 0 || this.inFlightCreations.size > 0) {
+      while (
+        this.rooms.size > 0 ||
+        this.inFlightCreations.size > 0 ||
+        this.inFlightDeletions.size > 0
+      ) {
         for (const id of Array.from(this.rooms.keys())) {
           await this.deleteRoom(id);
         }
         if (this.inFlightCreations.size > 0) {
           await Promise.allSettled(Array.from(this.inFlightCreations));
+        }
+        if (this.inFlightDeletions.size > 0) {
+          await Promise.allSettled(Array.from(this.inFlightDeletions));
         }
       }
     } finally {

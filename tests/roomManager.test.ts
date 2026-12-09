@@ -472,4 +472,31 @@ describe('RoomManager.createRoom atomic rollback', () => {
 
     await rooms.stopAll();
   });
+
+  it('blocks new joinAgent calls while deleteRoom is awaiting active agent stop', async () => {
+    const config = createTestConfig();
+    const rooms = new RoomManager(config);
+
+    const firstSession = createMockGeminiSession();
+    mockState.liveConnect.mockResolvedValueOnce(firstSession);
+    const created = await rooms.createRoom({ title: 'Delete Race' });
+
+    let resolveDisconnect!: () => void;
+    mockState.createdRooms[0].disconnect.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDisconnect = resolve;
+        }),
+    );
+
+    const deletePromise = rooms.deleteRoom(created.id);
+
+    // While deleteRoom is awaiting disconnect, joinAgent must fail and not start a replacement.
+    await expect(rooms.joinAgent(created.id)).rejects.toThrow('Room not found.');
+    expect(mockState.liveConnect).toHaveBeenCalledTimes(1);
+
+    resolveDisconnect();
+    await deletePromise;
+    expect(rooms.listRooms()).toEqual([]);
+  });
 });
