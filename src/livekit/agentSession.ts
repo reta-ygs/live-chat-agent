@@ -45,6 +45,7 @@ export class LiveKitAgentSession {
   private screenVisionEnabled: boolean;
   private closed = false;
   private cleanupPromise: Promise<void> | null = null;
+  private abortStartup: ((err: Error) => void) | null = null;
   private lastVisionFrameAt = 0;
 
   constructor(options: LiveKitAgentSessionOptions) {
@@ -55,6 +56,12 @@ export class LiveKitAgentSession {
   async start(): Promise<void> {
     this.closed = false;
     this.cleanupPromise = null;
+
+    const startupAbortPromise = new Promise<never>((_, reject) => {
+      this.abortStartup = reject;
+    });
+    // Prevent unhandled rejection if stop() triggers abort while no race is awaiting it.
+    startupAbortPromise.catch(() => {});
 
     this.room.on(
       RoomEvent.TrackSubscribed,
@@ -87,26 +94,42 @@ export class LiveKitAgentSession {
     });
 
     try {
-      await this.options.provider.connect();
+      const providerConnect = this.options.provider.connect();
+      providerConnect
+        .then(() => {
+          if (this.closed) {
+            try {
+              this.options.provider.close();
+            } catch (closeErr) {
+              console.error('[LiveKit] Failed to close provider after late connect:', closeErr);
+            }
+          }
+        })
+        .catch(() => {});
+      await Promise.race([providerConnect, startupAbortPromise]);
       if (this.closed) {
         try {
           this.options.provider.close();
-        } catch {
-          // ignore
+        } catch (closeErr) {
+          console.error('[LiveKit] Failed to close provider after startup cancellation:', closeErr);
         }
         throw new Error('LiveKit agent session was closed during startup.');
       }
 
-      await this.room.connect(this.options.livekitUrl, this.options.token, {
+      const roomConnect = this.room.connect(this.options.livekitUrl, this.options.token, {
         autoSubscribe: true,
         dynacast: true,
       });
+      roomConnect
+        .then(() => {
+          if (this.closed) {
+            void this.disconnectRoomWithRetry();
+          }
+        })
+        .catch(() => {});
+      await Promise.race([roomConnect, startupAbortPromise]);
       if (this.closed) {
-        try {
-          await this.room.disconnect();
-        } catch {
-          // ignore
-        }
+        await this.disconnectRoomWithRetry();
         throw new Error('LiveKit agent session was closed during startup.');
       }
 
@@ -116,7 +139,11 @@ export class LiveKitAgentSession {
       const publishOptions = new TrackPublishOptions({
         source: TrackSource.SOURCE_MICROPHONE,
       });
-      await this.room.localParticipant?.publishTrack(localTrack, publishOptions);
+      const publishPromise = this.room.localParticipant?.publishTrack(localTrack, publishOptions);
+      if (publishPromise) {
+        publishPromise.catch(() => {});
+        await Promise.race([publishPromise, startupAbortPromise]);
+      }
       if (this.closed) {
         throw new Error('LiveKit agent session was closed during startup.');
       }
@@ -126,6 +153,8 @@ export class LiveKitAgentSession {
     } catch (err) {
       await this.stop().catch(() => {});
       throw err;
+    } finally {
+      this.abortStartup = null;
     }
   }
 
@@ -256,7 +285,27 @@ export class LiveKitAgentSession {
 
   async stop(): Promise<void> {
     this.closed = true;
+    const abort = this.abortStartup;
+    this.abortStartup = null;
+    if (abort) {
+      abort(new Error('LiveKit agent session was closed during startup.'));
+    }
     await this.cleanupResources();
+  }
+
+  private async disconnectRoomWithRetry(): Promise<void> {
+    const maxAttempts = 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await this.room.disconnect();
+        return;
+      } catch (err) {
+        console.error(
+          `[LiveKit] Failed to disconnect room during cleanup (attempt ${attempt}/${maxAttempts}):`,
+          err,
+        );
+      }
+    }
   }
 
   private cleanupResources(): Promise<void> {
@@ -269,26 +318,22 @@ export class LiveKitAgentSession {
         this.interruptPlayback();
         try {
           this.options.provider.close();
-        } catch {
-          // ignore
+        } catch (err) {
+          console.error('[LiveKit] Failed to close AI provider during cleanup:', err);
         }
         try {
           this.room.removeAllListeners();
-        } catch {
-          // ignore
+        } catch (err) {
+          console.error('[LiveKit] Failed to remove room listeners during cleanup:', err);
         }
-        try {
-          await this.room.disconnect();
-        } catch {
-          // ignore
-        }
+        await this.disconnectRoomWithRetry();
         const localTrack = this.localTrack;
         this.localTrack = null;
         if (localTrack) {
           try {
             await localTrack.close(false);
-          } catch {
-            // ignore
+          } catch (err) {
+            console.error('[LiveKit] Failed to close local audio track during cleanup:', err);
           }
         }
         const audioSource = this.audioSource;
@@ -296,8 +341,8 @@ export class LiveKitAgentSession {
         if (audioSource) {
           try {
             await audioSource.close();
-          } catch {
-            // ignore
+          } catch (err) {
+            console.error('[LiveKit] Failed to close audio source during cleanup:', err);
           }
         }
       })();

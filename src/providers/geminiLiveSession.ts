@@ -9,6 +9,8 @@ import {
 } from '@google/genai';
 import type { RealtimeProvider, RealtimeProviderOptions } from './types.js';
 
+const CONNECT_TIMEOUT_MS = 15_000;
+
 export class GeminiLiveSession implements RealtimeProvider {
   readonly provider = 'gemini' as const;
   readonly inputSampleRate = 16000 as const;
@@ -18,6 +20,7 @@ export class GeminiLiveSession implements RealtimeProvider {
   private readonly ai: GoogleGenAI;
   private session: Session | null = null;
   private closed = false;
+  private abortPendingConnect: ((err: Error) => void) | null = null;
 
   constructor(options: RealtimeProviderOptions) {
     this.options = options;
@@ -30,9 +33,11 @@ export class GeminiLiveSession implements RealtimeProvider {
   async connect(): Promise<void> {
     this.closed = false;
     let connected = false;
+    let timedOut = false;
+    let timeout: ReturnType<typeof setTimeout> | null = null;
 
     try {
-      const session = await this.ai.live.connect({
+      const connectPromise = this.ai.live.connect({
         model: this.options.model,
         config: {
           responseModalities: [Modality.AUDIO],
@@ -86,6 +91,33 @@ export class GeminiLiveSession implements RealtimeProvider {
         },
       });
 
+      // Ensure late resolution or rejection never leaks a session or causes unhandled rejections.
+      connectPromise
+        .then((session) => {
+          if (this.closed || timedOut) {
+            try {
+              session.close();
+            } catch {
+              // ignore close errors
+            }
+          }
+        })
+        .catch(() => {});
+
+      const cancelOrTimeoutPromise = new Promise<never>((_, reject) => {
+        this.abortPendingConnect = (err: Error) => {
+          reject(err);
+        };
+        timeout = setTimeout(() => {
+          timedOut = true;
+          this.closed = true;
+          reject(new Error(`Gemini Live timed out after ${CONNECT_TIMEOUT_MS}ms`));
+        }, CONNECT_TIMEOUT_MS);
+      });
+      cancelOrTimeoutPromise.catch(() => {});
+
+      const session = await Promise.race([connectPromise, cancelOrTimeoutPromise]);
+
       if (this.closed) {
         try {
           session.close();
@@ -101,6 +133,12 @@ export class GeminiLiveSession implements RealtimeProvider {
       this.closed = true;
       this.session = null;
       throw err;
+    } finally {
+      if (timeout) {
+        clearTimeout(timeout);
+        timeout = null;
+      }
+      this.abortPendingConnect = null;
     }
   }
 
@@ -167,6 +205,12 @@ export class GeminiLiveSession implements RealtimeProvider {
   }
 
   close(): void {
+    const abortPending = this.abortPendingConnect;
+    this.abortPendingConnect = null;
+    if (abortPending) {
+      this.closed = true;
+      abortPending(new Error('Gemini Live session closed before setup completed.'));
+    }
     if (this.closed) return;
     this.closed = true;
     try {
