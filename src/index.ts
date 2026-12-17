@@ -1,3 +1,4 @@
+import { loadRuntimeEnv } from './geminiSecret.js';
 import { serve } from '@hono/node-server';
 import { dispose } from '@livekit/rtc-node';
 import { loadConfig } from './config.js';
@@ -5,7 +6,7 @@ import { KubernetesLeaseLeaderElection } from './leaderElection.js';
 import { RoomManager } from './roomManager.js';
 import { createAdminApp, createPublicApp } from './server.js';
 
-const config = loadConfig();
+const config = loadConfig(await loadRuntimeEnv());
 const rooms = new RoomManager(config);
 const leaderElection = new KubernetesLeaseLeaderElection({
   ...config.leaderElection,

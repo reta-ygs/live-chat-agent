@@ -33,7 +33,7 @@ describe('Admin & Public Hono servers', () => {
       publicBaseUrl: string;
       livekitConfigured: boolean;
     };
-    expect(body.availableProviders).toEqual(['gemini']);
+    expect(body.availableProviders).toEqual(['gemini', 'gemini-duplex']);
     expect(body.publicBaseUrl).toBe('https://ai-meet.reta.dev');
     expect(body.livekitConfigured).toBe(true);
   });

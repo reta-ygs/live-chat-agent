@@ -9,7 +9,7 @@ describe('loadConfig', () => {
   it('defaults to gemini and sets admin/public ports', () => {
     const cfg = loadConfig({ GEMINI_API_KEY: 'test-key' });
     expect(cfg.defaultProvider).toBe('gemini');
-    expect(cfg.geminiModel).toBe('gemini-4-live');
+    expect(cfg.geminiModel).toBe('gemini-live-1');
     expect(cfg.defaultGeminiVoice).toBe('Aoede');
     expect(cfg.adminPort).toBe(8080);
     expect(cfg.publicPort).toBe(8081);

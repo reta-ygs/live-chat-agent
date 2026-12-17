@@ -1,3 +1,4 @@
+import { GeminiDuplexSession } from './geminiDuplexSession.js';
 import type { VoiceProvider } from '../config.js';
 import { GeminiLiveSession } from './geminiLiveSession.js';
 import { OpenAIRealtimeSession } from './openaiRealtimeSession.js';
@@ -10,6 +11,7 @@ export function createRealtimeProvider(
   if (provider === 'openai') {
     return new OpenAIRealtimeSession(options);
   }
+  if (provider === 'gemini-duplex') return new GeminiDuplexSession(options);
   return new GeminiLiveSession(options);
 }
 

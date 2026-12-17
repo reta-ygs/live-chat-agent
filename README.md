@@ -23,3 +23,16 @@ cp .env.example .env
 npm install
 npm run dev
 ```
+
+### Gemini のモデルと認証
+
+管理画面で会議室ごとに Gemini Live 1（既定の `gemini`）と Gemini Live Duplex 1（`gemini-duplex`）を選べます。
+通常のモデルは `GEMINI_MODEL` で変更できます。
+Duplex は同時発話に対応し、英語に最適化されています。
+接続時間に応じて課金され、手動のテキスト指示と割り込み設定には対応しません。
+
+`GEMINI_SECRET_RESOURCE=projects/PROJECT_ID/secrets/SECRET_ID` を設定すると、起動時に Google Application Default Credentials で Secret Manager から最新版を取得します。
+Kubernetes では Workload Identity Federation の外部アカウント設定を `GOOGLE_APPLICATION_CREDENTIALS` に指定し、対象シークレットだけに読み取りを許可します。
+取得失敗時は起動を中止します。
+キーの更新後はプロセスを再起動してください。
+ローカルでは `GEMINI_SECRET_RESOURCE` を省略して `GEMINI_API_KEY` を利用できます。

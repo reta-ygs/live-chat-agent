@@ -417,6 +417,7 @@ export class RoomManager {
   sendText(id: string, text: string): void {
     const room = this.rooms.get(id);
     if (!room?.agent) throw new Error('AI agent is not active in this room.');
+    if (room.provider === 'gemini-duplex') throw new Error('Duplex does not support text input.');
     const trimmed = text.trim();
     if (!trimmed) throw new Error('Text cannot be empty.');
     room.agent.sendText(trimmed);
@@ -550,7 +551,7 @@ export class RoomManager {
       agentConnected: room.agent !== null,
       muted: room.agent?.isMuted() ?? false,
       screenVisionEnabled: room.agent?.isScreenVisionEnabled() ?? room.enableScreenVision,
-      supportsScreenVision: room.provider === 'gemini',
+      supportsScreenVision: room.provider !== 'openai',
       activeRecording: room.activeRecording ?? undefined,
       recordings: room.recordings,
       lastError: room.lastError,

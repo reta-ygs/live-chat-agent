@@ -63,7 +63,7 @@ export function createAdminApp(
 
   app.get('/api/config', (c) => {
     const availableProviders = [
-      ...(config.geminiApiKey ? (['gemini'] as const) : []),
+      ...(config.geminiApiKey ? (['gemini', 'gemini-duplex'] as const) : []),
       ...(config.openaiApiKey ? (['openai'] as const) : []),
     ];
     return c.json({
@@ -71,6 +71,7 @@ export function createAdminApp(
       livekitConfigured: rooms.isLiveKitConfigured(),
       recordingConfigured: rooms.isRecordingConfigured(),
       defaultProvider: config.defaultProvider,
+      geminiLabel: config.geminiModel === 'gemini-live-1' ? 'Gemini Live 1' : 'Gemini Live',
       defaultBotName: config.defaultBotName,
       availableProviders,
       modes: BOT_MODES.map((id) => ({
@@ -80,10 +81,12 @@ export function createAdminApp(
       })),
       voices: {
         gemini: GEMINI_VOICE_OPTIONS,
+        'gemini-duplex': GEMINI_VOICE_OPTIONS,
         openai: OPENAI_VOICE_OPTIONS,
       },
       defaultVoices: {
         gemini: config.defaultGeminiVoice,
+        'gemini-duplex': config.defaultGeminiVoice,
         openai: config.defaultOpenaiVoice,
       },
     });
@@ -393,7 +396,7 @@ const ADMIN_HTML = `<!doctype html>
       $('r2Badge').textContent = cfg.recordingConfigured ? 'R2 録画 OK' : 'R2 録画 未設定';
       $('r2Badge').className = 'badge ' + (cfg.recordingConfigured ? 'ok' : 'warn');
       $('provider').innerHTML = cfg.availableProviders
-        .map((p) => \`<option value="\${p}">\${p === 'gemini' ? 'Gemini Live' : 'OpenAI Realtime'}</option>\`)
+        .map((p) => \`<option value="\${p}">\${p === 'gemini' ? cfg.geminiLabel : p === 'gemini-duplex' ? 'Gemini Live Duplex 1（英語推奨・時間課金・テキスト不可）' : 'OpenAI Realtime'}</option>\`)
         .join('');
       $('provider').value = cfg.defaultProvider;
       $('mode').innerHTML = cfg.modes
@@ -445,7 +448,7 @@ const ADMIN_HTML = `<!doctype html>
                  <button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'ogg'})">録音開始 (OGG)</button>\`}
             <button class="danger" onclick="doAction('/api/rooms/\${r.id}', 'DELETE')">会議室を終了</button>
           </div>
-          \${r.agentConnected ? \`
+          \${r.agentConnected && r.provider !== 'gemini-duplex' ? \`
           <div class="actions" style="margin-top:10px;">
             <input id="say-\${r.id}" type="text" placeholder="AI にテキストで指示（例: 今の議論を要約して）" style="flex:1; margin:0;" />
             <button onclick="sendSay('\${r.id}')">送信</button>

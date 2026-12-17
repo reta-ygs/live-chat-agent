@@ -1,6 +1,6 @@
 import 'dotenv/config';
 
-export const PROVIDER_OPTIONS = ['gemini', 'openai'] as const;
+export const PROVIDER_OPTIONS = ['gemini', 'gemini-duplex', 'openai'] as const;
 export type VoiceProvider = (typeof PROVIDER_OPTIONS)[number];
 
 export const BOT_MODES = ['casual', 'facilitator', 'assistant'] as const;
@@ -162,6 +162,7 @@ export function getApiKeyForProvider(provider: VoiceProvider, config: AppConfig)
 }
 
 export function getModelForProvider(provider: VoiceProvider, config: AppConfig): string {
+  if (provider === 'gemini-duplex') return 'gemini-live-duplex-1';
   return provider === 'openai' ? config.openaiModel : config.geminiModel;
 }
 
@@ -197,8 +198,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         `DEFAULT_PROVIDER must be one of ${PROVIDER_OPTIONS.join(', ')} (got "${rawDefaultProvider}").`,
       );
     }
-    if (rawDefaultProvider === 'gemini' && !geminiApiKey) {
-      throw new Error('DEFAULT_PROVIDER is "gemini" but GEMINI_API_KEY is not set.');
+    if (rawDefaultProvider !== 'openai' && !geminiApiKey) {
+      throw new Error('Gemini requires GEMINI_API_KEY or GEMINI_SECRET_RESOURCE.');
     }
     if (rawDefaultProvider === 'openai' && !openaiApiKey) {
       throw new Error('DEFAULT_PROVIDER is "openai" but OPENAI_API_KEY is not set.');
@@ -255,7 +256,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     livekitApiSecret,
     defaultProvider,
     geminiApiKey,
-    geminiModel: env.GEMINI_MODEL?.trim() || 'gemini-4-live',
+    geminiModel: env.GEMINI_MODEL?.trim() || 'gemini-live-1',
     defaultGeminiVoice,
     openaiApiKey,
     openaiModel: env.OPENAI_REALTIME_MODEL?.trim() || 'gpt-realtime',
