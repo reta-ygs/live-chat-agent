@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { runInNewContext } from 'node:vm';
 import { createAdminApp, createPublicApp } from '../src/server.js';
 import { loadConfig } from '../src/config.js';
+import { KubernetesLeaseLeaderElection } from '../src/leaderElection.js';
 import { RoomManager } from '../src/roomManager.js';
 
 type Row = {
@@ -926,5 +928,142 @@ describe('recording lifecycle', () => {
     }
     expect(stops).toEqual([]);
     expect((await request('stop')).status).toBe(200);
+  });
+
+  it('keeps parallel and repeated deletes pending until the same job is confirmed terminal', async () => {
+    const { admin, request, rows, active, attempt, id, rpc, stops } = await pending();
+    rows.push(active);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    rpc.stop = async () => {
+      entered.resolve();
+      await resume.promise;
+      throw new Error('lost stop response');
+    };
+    const remove = () => admin.request('/api/rooms/' + id, { method: 'DELETE' });
+    const first = remove();
+    await entered.promise;
+    const parallel = await remove();
+    resume.resolve();
+    const lost = await first;
+    const repeated = await remove();
+    for (const response of [parallel, lost, repeated]) {
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({
+        ok: false,
+        unresolved: { attemptId: attempt.attemptId },
+      });
+    }
+    rows[0].status = 'EGRESS_ENDING';
+    expect((await request('check')).status).toBe(200);
+    expect((await remove()).status).toBe(202);
+    rows[0] = terminal(rows[0]);
+    expect((await request('check')).status).toBe(200);
+    const done = await remove();
+    expect(done.status).toBe(200);
+    expect(await done.json()).toEqual({ ok: true });
+    expect(stops).toEqual(['job-0']);
+  });
+
+  it.each([0, 3000])('shares the shutdown deadline across lease release (%i ms) and cleanup', async (leaseDelay) => {
+    const { rooms, id, rpc, stops, queries } = await setup();
+    const { recordingAttempt } = await rooms.startRecording(id);
+    vi.spyOn(fs, 'readFile').mockResolvedValue('fixture');
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const election = new KubernetesLeaseLeaderElection({
+      enabled: true,
+      identity: 'owner',
+      namespace: 'test',
+      leaseName: 'lease',
+      leaseDurationSeconds: 20,
+      renewIntervalMs: 60000,
+      apiUrl: 'https://example.invalid',
+      logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      fetchImpl: async (_, init) => {
+        if (init?.method === 'GET') return Response.json({ spec: { holderIdentity: 'owner' } });
+        if (JSON.parse(String(init?.body)).spec.holderIdentity === '') await wait(leaseDelay);
+        return Response.json({});
+      },
+      onLoseLeadership: async () => { await rooms.stopAll(); },
+    });
+    await election.start();
+    expect(election.isLeader()).toBe(true);
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    rpc.list = async (items) => {
+      if (queries.length === 1) {
+        await wait(8000);
+        throw new Error('lookup failed');
+      }
+      await wait(6000);
+      return Response.json({ items });
+    };
+    const result = rooms.shutdown(() => election.stop()).then((unresolved) => ({
+      unresolved,
+      elapsed: performance.now(),
+    }));
+    await vi.advanceTimersByTimeAsync(17000);
+    const { unresolved, elapsed } = await result;
+    expect(election.isLeader()).toBe(false);
+    expect(stops).toHaveLength(0);
+    expect(queries).toHaveLength(2);
+    expect(elapsed).toBe(12000);
+    expect(unresolved).toMatchObject([{ attemptId: recordingAttempt!.attemptId, timedOut: true }]);
+  });
+
+  it.each(['stable', 'changed'])('checks hidden terminal history again before clearing (%s)', async (mode) => {
+    const { request, rows, active, rooms, id, stops, methods } = await pending();
+    rows.push(terminal(active));
+    expect((await request('check')).status).toBe(200);
+    expect(rooms.getRoom(id)?.recordings).toEqual([]);
+    await expect(rooms.startRecording(id, 'ogg')).rejects.toThrow();
+    rows.pop();
+    const second = rooms.getRoom(id)!.recordingAttempt!;
+    const options = { attemptId: second.attemptId };
+    expect((await request('check', options)).status).toBe(200);
+    expect(rooms.getRoom(id)?.recordingAttempt?.mayClear).toBe(true);
+    expect((await request('clear', { ...options, token: 'invalid' })).status).toBe(403);
+    expect((await request('clear', options)).status).toBe(400);
+    if (mode === 'changed') rows[0].endedAt = '2000000000';
+    const clear = await request('clear', { ...options, verified: second.attemptId });
+    expect(clear.status).toBe(mode === 'stable' ? 200 : 409);
+    expect(rooms.getRoom(id)?.recordingAttempt?.attemptId).toBe(mode === 'stable' ? undefined : second.attemptId);
+    expect(stops).toEqual([]);
+    expect(methods.filter((method) => method === 'StartRoomCompositeEgress')).toHaveLength(2);
+  });
+
+  it.each(['ACTIVE', 'FAILED'])('shows starting until provider confirmation of %s', async (status) => {
+    const { config, rooms, id, rpc, rows } = await setup();
+    const admin = createAdminApp(config, rooms);
+    rpc.start = async (row) => {
+      row.status = 'EGRESS_STARTING';
+      return Response.json(row);
+    };
+    const start = await admin.request('/api/rooms/' + id + '/recording/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format: 'mp4' }),
+    });
+    const initial = await start.json();
+    expect(initial.recordingAttempt.state).toBe('starting');
+    expect(initial.activeRecording).toBeUndefined();
+    expect(initial.recordings).toEqual([]);
+    const html = await renderRooms(admin);
+    expect(html).toContain('開始中（MP4）');
+    expect(html).not.toContain('REC (');
+    rows[0] = status === 'ACTIVE' ? { ...rows[0], status: 'EGRESS_ACTIVE' } : terminal(rows[0], 'EGRESS_FAILED');
+    const check = await admin.request('/api/recording-attempts/' + initial.recordingAttempt.attemptId + '/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ term: 0 }),
+    });
+    expect(check.status).toBe(200);
+    const confirmed = status === 'ACTIVE';
+    expect((await check.json()).attempt.state).toBe(confirmed ? 'active' : 'ended');
+    const { rooms: [room] } = await (await admin.request('/api/rooms?recordings=1')).json();
+    expect(room.activeRecording?.egressId).toBe(confirmed ? 'job-0' : undefined);
+    expect(room.recordings).toHaveLength(confirmed ? 1 : 0);
+    const refreshed = await renderRooms(admin);
+    expect(refreshed.includes('REC (MP4)')).toBe(confirmed);
+    expect(refreshed).not.toContain('開始中（MP4）');
   });
 });

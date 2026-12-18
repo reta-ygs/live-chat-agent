@@ -46,8 +46,7 @@ async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[live-chat-agent] Received ${signal}, shutting down...`);
-  await leaderElection.stop();
-  const unresolved = await rooms.stopAll();
+  const unresolved = await rooms.shutdown(() => leaderElection.stop());
   adminServer.close();
   publicServer.close();
   await dispose().catch(() => {});

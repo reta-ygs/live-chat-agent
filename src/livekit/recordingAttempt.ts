@@ -12,7 +12,7 @@ const terminal = new Set([
 export type RecordingSummary = ReturnType<RecordingAttempt['summary']>;
 
 export class RecordingAttempt {
-  readonly started: Promise<RecordingInfo>;
+  readonly started: Promise<RecordingInfo | undefined>;
   closed = false;
   cancelled = false;
   private uncertain = false;
@@ -35,7 +35,7 @@ export class RecordingAttempt {
     start: Promise<EgressInfo>,
     private readonly details: Pick<RecordingInfo, 'format' | 'filepath'>,
     private readonly regional: boolean,
-    private readonly history: ReadonlyMap<string, string>,
+    private readonly history: Map<string, string>,
   ) {
     this.started = start
       .then(
@@ -44,7 +44,7 @@ export class RecordingAttempt {
           this.id = result.egressId;
           if (this.finish(result)) throw new Error('Recording ended before it became available.');
           if (!this.live(result)) throw new Error('Recording state unconfirmed.');
-          return this.publish(result);
+          return this.observe(result);
         },
         (error) => {
           if (
@@ -68,8 +68,10 @@ export class RecordingAttempt {
       });
   }
 
-  private publish(result: EgressInfo): RecordingInfo {
+  private observe(result: EgressInfo): RecordingInfo | undefined {
     this.uncertain = false;
+    if (result.status === EgressStatus.EGRESS_STARTING) return;
+    if (this.info) return this.info;
     this.info = {
       ...this.details,
       egressId: result.egressId,
@@ -99,7 +101,7 @@ export class RecordingAttempt {
           ? 'starting'
           : this.uncertain || this.cancelled || this.timedOut
             ? 'unconfirmed'
-            : 'active',
+            : this.info ? 'active' : 'starting',
       mayClear: this.checkedHistory !== undefined && this.uncertain && !this.id && this.stopState === 'unsent' && !this.busy,
     };
   }
@@ -132,7 +134,7 @@ export class RecordingAttempt {
         this.cancelled = true;
       }
       if (!this.live(current) || this.cancelled) return;
-      return this.info ?? this.publish(current);
+      return this.observe(current);
     } finally {
       this.busy = false;
     }
@@ -181,6 +183,7 @@ export class RecordingAttempt {
 
   private finish(result: EgressInfo): boolean {
     if (!terminal.has(result.status) || !(result.endedAt > 0n)) return false;
+    this.history.set(result.egressId, this.path);
     this.closed = true;
     if (this.info) {
       this.info.status = 'stopped';

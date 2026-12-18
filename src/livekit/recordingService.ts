@@ -97,7 +97,7 @@ export class RecordingService {
     return key;
   }
 
-  startRecording(roomName: string, format: RecordingFormat, previous: readonly RecordingInfo[]): RecordingAttempt {
+  startRecording(roomName: string, format: RecordingFormat, history: Map<string, string>): RecordingAttempt {
     if (!this.client || !this.starter || !this.config.r2) {
       throw new Error(
         'Recording requires LIVEKIT_* and R2_ACCOUNT_ID/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY.',
@@ -141,12 +141,6 @@ export class RecordingService {
     );
 
     const prefix = `r2://${r2.bucket}/`;
-    const history = new Map<string, string>();
-    for (const item of previous) {
-      if (item.status === 'stopped' && item.roomName === roomName && item.filepath.startsWith(prefix)) {
-        history.set(item.egressId, history.has(item.egressId) ? '' : item.filepath.slice(prefix.length));
-      }
-    }
     return new RecordingAttempt(this.client, roomName, filepath, attemptId, started, {
       format,
       filepath: prefix + filepath,
