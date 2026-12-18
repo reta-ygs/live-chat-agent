@@ -4,6 +4,7 @@ import os from 'node:os';
 export interface LeaderStatus {
   readonly enabled: boolean;
   readonly identity: string;
+  readonly term?: number;
   isLeader(): boolean;
 }
 
@@ -63,6 +64,7 @@ function buildDefaultApiUrl(env: NodeJS.ProcessEnv = process.env): string {
 export class KubernetesLeaseLeaderElection implements LeaderStatus {
   readonly enabled: boolean;
   readonly identity: string;
+  term = 0;
 
   private readonly leaseName: string;
   private readonly explicitNamespace?: string;
@@ -171,6 +173,7 @@ export class KubernetesLeaseLeaderElection implements LeaderStatus {
       return;
     }
     this.leader = next;
+    this.term++;
     if (next) {
       this.logger.log(`[leader-election] Acquired leadership (identity=${this.identity}, lease=${this.namespace}/${this.leaseName})`);
       await this.onGainLeadership?.();

@@ -14,6 +14,7 @@ import {
   type VoiceName,
   type VoiceProvider,
 } from './config.js';
+import type { RecordingAttempt, RecordingSummary } from './livekit/recordingAttempt.js';
 import { LiveKitAgentSession } from './livekit/agentSession.js';
 import {
   RecordingService,
@@ -22,6 +23,8 @@ import {
   type StoredRecording,
 } from './livekit/recordingService.js';
 import { createRealtimeProvider } from './providers/index.js';
+
+const RECORDING_DRAIN_MS = 12_000;
 
 export interface CreateRoomRequest {
   title?: string;
@@ -50,6 +53,7 @@ export interface RoomSummary {
   screenVisionEnabled: boolean;
   supportsScreenVision: boolean;
   activeRecording?: RecordingInfo;
+  recordingAttempt?: RecordingSummary;
   recordings: RecordingInfo[];
   lastError?: string;
 }
@@ -71,6 +75,7 @@ interface ManagedRoom {
   pendingJoin: Promise<RoomSummary> | null;
   joinCancelled: boolean;
   deleting: boolean;
+  recording?: RecordingAttempt;
   activeRecording: RecordingInfo | null;
   recordings: RecordingInfo[];
   lastError?: string;
@@ -83,6 +88,8 @@ export class RoomManager {
   private readonly inFlightCreations = new Set<Promise<unknown>>();
   private readonly inFlightDeletions = new Set<Promise<void>>();
   private stoppingCount = 0;
+  private readonly unresolved = new Set<RecordingAttempt>();
+  private readonly drains = new Map<RecordingAttempt, Promise<void>>();
 
   constructor(config: AppConfig) {
     this.config = config;
@@ -425,27 +432,105 @@ export class RoomManager {
 
   async startRecording(id: string, rawFormat?: string): Promise<RoomSummary> {
     const room = this.rooms.get(id);
-    if (!room) throw new Error('Room not found.');
-    if (room.activeRecording) {
-      throw new Error('Recording is already active for this room.');
-    }
+    if (!room || room.deleting || this.stoppingCount) throw new Error('Room not available.');
+    if (room.recording) throw new Error('Check the existing recording before starting another.');
     const format: RecordingFormat = isRecordingFormat(rawFormat) ? rawFormat : 'mp4';
-    const info = await this.recorder.startRecording(room.roomName, format);
-    room.activeRecording = info;
-    room.recordings.unshift(info);
+    const attempt = this.recorder.startRecording(room.roomName, format, room.recordings);
+    room.recording = attempt;
+    try {
+      const info = await attempt.started;
+      if (attempt.cancelled || room.recording !== attempt || this.rooms.get(id) !== room || this.stoppingCount) {
+        throw new Error('Recording start cancelled.');
+      }
+      room.activeRecording = info;
+      room.recordings.unshift(info);
+      return this.toSummary(room);
+    } finally {
+      if (attempt.closed && room.recording === attempt) {
+        room.recording = undefined;
+        room.activeRecording = null;
+      }
+    }
+  }
+
+  unresolvedRecordings(): RecordingSummary[] {
+    return [...this.unresolved].map(attempt => attempt.summary());
+  }
+
+  async recordingAction(
+    attemptId: string,
+    action: 'check' | 'stop' | 'clear',
+    authorized: () => boolean,
+    retryId?: string,
+  ): Promise<RecordingSummary> {
+    const room = [...this.rooms.values()].find(r => r.recording?.attemptId === attemptId);
+    const attempt = room?.recording ?? [...this.unresolved].find(r => r.attemptId === attemptId);
+    if (!attempt) throw new Error('Stale recording operation.');
+    const revision = attempt.revision;
+    const valid = () => authorized() && attempt.revision === revision && !this.stoppingCount && (room
+      ? this.rooms.get(room.id) === room && room.recording === attempt
+      : this.unresolved.has(attempt));
+    if (!valid() || this.drains.has(attempt)) throw new Error('Recording operation changed.');
+    if (action === 'stop') {
+      await attempt.stop(valid, false, retryId);
+    } else {
+      const info = await attempt.check(valid, action === 'clear');
+      if (info && room && valid() && !room.activeRecording) {
+        room.activeRecording = info;
+        room.recordings.unshift(info);
+      }
+    }
+    if (!valid()) throw new Error('Recording operation changed.');
+    if (attempt.closed) {
+      this.unresolved.delete(attempt);
+      if (room) {
+        room.recording = undefined;
+        room.activeRecording = null;
+      }
+    }
+    return attempt.summary();
+  }
+
+  async stopRecording(id: string, expected?: string, authorized = () => true, retryId?: string): Promise<RoomSummary> {
+    const room = this.rooms.get(id);
+    if (!room) throw new Error('Room not found.');
+    if (expected !== undefined && room.recording?.attemptId !== expected) throw new Error('Stale recording operation.');
+    if (room.recording) await this.recordingAction(room.recording.attemptId, 'stop', authorized, retryId);
     return this.toSummary(room);
   }
 
-  async stopRecording(id: string): Promise<RoomSummary> {
-    const room = this.rooms.get(id);
-    if (!room) throw new Error('Room not found.');
-    const rec = room.activeRecording;
-    if (!rec) return this.toSummary(room);
-    await this.recorder.stopRecording(rec.egressId);
-    rec.status = 'stopped';
-    rec.stoppedAt = new Date().toISOString();
-    room.activeRecording = null;
-    return this.toSummary(room);
+  private retireRecording(attempt: RecordingAttempt): Promise<void> {
+    const current = this.drains.get(attempt);
+    if (current) return current;
+    if (attempt.timedOut && attempt.inFlight) return Promise.resolve();
+    attempt.revision++;
+    this.unresolved.add(attempt);
+    const task = this.drainRecording(attempt).finally(() => this.drains.delete(attempt));
+    this.drains.set(attempt, task);
+    return task;
+  }
+
+  private async drainRecording(attempt: RecordingAttempt): Promise<void> {
+    let expired = false;
+    const until = performance.now() + RECORDING_DRAIN_MS;
+    let timer: NodeJS.Timeout | undefined;
+    const valid = () => !expired && performance.now() < until && this.unresolved.has(attempt);
+    try {
+      const cleanup = attempt.stop(valid, true);
+      await Promise.race([cleanup, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new Error('Recording cleanup deadline exceeded.'));
+        }, RECORDING_DRAIN_MS);
+      })]);
+      if (attempt.closed) this.unresolved.delete(attempt);
+    } catch {
+      if (expired || performance.now() >= until) attempt.timedOut = true;
+      const {attemptId, roomName, format, stopState, timedOut} = attempt.summary();
+      console.error('[RoomManager] Unconfirmed recording', {attemptId, roomName, format, stopState, timedOut});
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async listStoredRecordings(): Promise<StoredRecording[]> {
@@ -460,7 +545,7 @@ export class RoomManager {
     await this.recorder.deleteStoredRecording(key);
   }
 
-  async deleteRoom(id: string): Promise<void> {
+  async deleteRoom(id: string): Promise<RecordingSummary | undefined> {
     const room = this.rooms.get(id);
     if (!room) return;
     room.deleting = true;
@@ -470,17 +555,7 @@ export class RoomManager {
     }
 
     const deletePromise = (async () => {
-      if (room.activeRecording) {
-        const rec = room.activeRecording;
-        room.activeRecording = null;
-        try {
-          await this.recorder.stopRecording(rec.egressId);
-          rec.status = 'stopped';
-          rec.stoppedAt = new Date().toISOString();
-        } catch (err) {
-          console.error('[RoomManager] Failed to stop recording during room deletion:', err);
-        }
-      }
+      const recording = room.recording && this.retireRecording(room.recording);
       const agent = room.agent;
       room.agent = null;
       const pendingAgent = room.pendingAgent;
@@ -504,6 +579,7 @@ export class RoomManager {
       if (pendingJoin) {
         await pendingJoin.catch(() => {});
       }
+      await recording;
     })();
 
     const tracked = deletePromise.finally(() => {
@@ -511,10 +587,22 @@ export class RoomManager {
     });
     this.inFlightDeletions.add(tracked);
     await tracked;
+    return room.recording && this.unresolved.has(room.recording) ? room.recording.summary() : undefined;
   }
 
-  async stopAll(): Promise<void> {
+  async stopAll(): Promise<RecordingSummary[]> {
     this.stoppingCount += 1;
+    const recordings = new Set(this.unresolved);
+    for (const room of this.rooms.values()) {
+      if (room.recording) {
+        recordings.add(room.recording);
+        room.recording = undefined;
+      }
+    }
+    for (const rec of recordings) {
+      const pending = this.retireRecording(rec).finally(() => this.inFlightDeletions.delete(pending));
+      this.inFlightDeletions.add(pending);
+    }
     try {
       while (
         this.rooms.size > 0 ||
@@ -534,6 +622,7 @@ export class RoomManager {
     } finally {
       this.stoppingCount -= 1;
     }
+    return this.unresolvedRecordings();
   }
 
   private toSummary(room: ManagedRoom): RoomSummary {
@@ -553,6 +642,7 @@ export class RoomManager {
       screenVisionEnabled: room.agent?.isScreenVisionEnabled() ?? room.enableScreenVision,
       supportsScreenVision: room.provider !== 'openai',
       activeRecording: room.activeRecording ?? undefined,
+      recordingAttempt: room.recording?.summary(),
       recordings: room.recordings,
       lastError: room.lastError,
     };

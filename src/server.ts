@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   BOT_MODES,
@@ -47,6 +48,7 @@ export function createAdminApp(
   config: AppConfig,
   rooms: RoomManager,
   leaderStatus: LeaderStatus = ALWAYS_LEADER,
+  recoveryToken?: string,
 ): Hono {
   const app = new Hono();
 
@@ -92,7 +94,36 @@ export function createAdminApp(
     });
   });
 
-  app.get('/api/rooms', (c) => c.json({ rooms: rooms.listRooms() }));
+  app.get('/api/rooms', (c) => c.json(c.req.query('recordings') === '1' ? {
+    rooms: rooms.listRooms(),
+    unresolved: rooms.unresolvedRecordings(),
+    term: leaderStatus.term ?? 0,
+  } : {rooms:rooms.listRooms()}));
+
+  app.post('/api/recording-attempts/:attemptId/:action', async (c) => {
+    const { attemptId, action } = c.req.param();
+    if (action !== 'check' && action !== 'stop' && action !== 'clear') return c.notFound();
+    const term = leaderStatus.term ?? 0;
+    const authorized = () => leaderStatus.isLeader() && (leaderStatus.term ?? 0) === term;
+    if (action === 'clear') {
+      const digest = (value: string) => createHash('sha256').update(value).digest();
+      if (!recoveryToken || recoveryToken.trim().length < 32 ||
+          !timingSafeEqual(digest(c.req.header('Authorization') ?? ''), digest('Bearer ' + recoveryToken))) {
+        return c.json({ error: 'Operator authorization required.' }, 403);
+      }
+    }
+    const body = await c.req.json<{term?: number; verifiedInactive?: string; retryId?: string}>().catch(() => null);
+    if (!authorized() || body?.term !== term) return c.json({ error: 'Refresh recording status.' }, 409);
+    if (action === 'clear' && body.verifiedInactive !== attemptId) {
+      return c.json({ error: 'Confirm the exact attempt independently.' }, 400);
+    }
+    try {
+      const attempt = await rooms.recordingAction(attemptId, action, authorized, body.retryId);
+      return c.json({ attempt });
+    } catch (err) {
+      return c.json({error: err instanceof Error ? err.message : 'Recording unresolved.'},409);
+    }
+  });
 
   app.post('/api/rooms', async (c) => {
     let body: CreateRoomRequest;
@@ -110,7 +141,8 @@ export function createAdminApp(
   });
 
   app.delete('/api/rooms/:id', async (c) => {
-    await rooms.deleteRoom(c.req.param('id'));
+    const unresolved = await rooms.deleteRoom(c.req.param('id'));
+    if (unresolved) return c.json({ok:false, error:'Room removed. Recording cleanup unconfirmed.', unresolved},202);
     return c.json({ ok: true });
   });
 
@@ -160,7 +192,9 @@ export function createAdminApp(
 
   app.post('/api/rooms/:id/recording/start', async (c) => {
     try {
+      const term = leaderStatus.term;
       const body: { format?: string } = await c.req.json<{ format?: string }>().catch(() => ({}));
+      if (!leaderStatus.isLeader() || term !== leaderStatus.term) return c.body(null, 503);
       return c.json(await rooms.startRecording(c.req.param('id'), body.format));
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -169,9 +203,13 @@ export function createAdminApp(
 
   app.post('/api/rooms/:id/recording/stop', async (c) => {
     try {
-      return c.json(await rooms.stopRecording(c.req.param('id')));
+      const term = leaderStatus.term ?? 0;
+      const authorized = () => leaderStatus.isLeader() && (leaderStatus.term ?? 0) === term;
+      const body = await c.req.json<{attemptId?: string; term?: number; retryId?: string}>().catch(() => null);
+      if (!authorized() || !body?.attemptId || body.term !== term) return c.json({error:'Refresh recording status.'},409);
+      return c.json(await rooms.stopRecording(c.req.param('id'), body.attemptId, authorized, body.retryId));
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
     }
   });
 
@@ -360,6 +398,7 @@ const ADMIN_HTML = `<!doctype html>
     <div id="error" class="error"></div>
   </div>
 
+  <div id="pendingRecordings"></div>
   <div id="roomsContainer"></div>
 
   <div class="card">
@@ -413,12 +452,33 @@ const ADMIN_HTML = `<!doctype html>
         body: body ? JSON.stringify(body) : undefined,
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Request failed');
+      if (!res.ok || data.ok === false) throw new Error(data.error || 'Request failed');
       return data;
     }
 
+    function recordingControls(a, term) {
+      const state = { starting: '開始中', unconfirmed: '未確認', active: '録画中', ended: '終了' };
+      const path = '/api/recording-attempts/' + a.attemptId;
+      const status = a.timedOut ? '終了待ち期限超過' : state[a.state];
+      return \`<div class="rec-list">
+        <strong>\${status}（\${a.format.toUpperCase()}）</strong>
+        <div>操作 ID　\${a.attemptId}</div>
+        <div>会議室　\${a.roomName}</div>
+        <button class="secondary" onclick="doAction('\${path}/check','POST',{term:\${term}})">状態を照合</button>
+        \${a.stopState === 'unsent' ? \`<button class="danger" onclick="doAction('\${path}/stop','POST',{term:\${term}})">録画/録音 停止</button>\`
+          : a.stopState === 'rejected' && a.retryId
+            ? \`<span>停止拒否・権限を確認してください</span><button class="danger" onclick="doAction('\${path}/stop','POST',{term:\${term},retryId:'\${a.retryId}'})">停止を再試行</button>\`
+            : a.stopState === 'rejected' ? '<span>停止拒否・状態を再確認してください</span>'
+              : '<span>停止送信済み・終了未確認</span>'}
+        \${a.mayClear ? '<div>別経路で未稼働を確認してから管理者が保留解除できます。</div>' : ''}
+      </div>\`;
+    }
+
     async function refreshRooms() {
-      const { rooms } = await (await fetch('/api/rooms')).json();
+      const { rooms, unresolved, term } = await (await fetch('/api/rooms?recordings=1')).json();
+      $('pendingRecordings').innerHTML = unresolved.length
+        ? '<div class="card"><h2>削除後の録画・録音（未確認）</h2>' + unresolved.map(a => recordingControls(a, term)).join('') + '</div>'
+        : '';
       const el = $('roomsContainer');
       if (!rooms.length) {
         el.innerHTML = '<div class="card" style="color:var(--muted);">稼働中の会議室はありません。</div>';
@@ -430,7 +490,7 @@ const ADMIN_HTML = `<!doctype html>
             <strong>\${r.title}</strong>
             <div class="actions">
               <span class="badge \${r.agentConnected ? 'ok' : ''}">\${r.agentConnected ? 'AI 参加中 (' + r.provider + ')' : 'AI 待機'}</span>
-              \${r.activeRecording ? '<span class="badge rec">REC (' + r.activeRecording.format.toUpperCase() + ')</span>' : ''}
+              \${r.activeRecording && r.recordingAttempt?.state === 'active' ? '<span class="badge rec">REC (' + r.activeRecording.format.toUpperCase() + ')</span>' : ''}
             </div>
           </div>
           <div class="url-box">
@@ -442,8 +502,8 @@ const ADMIN_HTML = `<!doctype html>
               ? \`<button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/leave')">AI 退出</button>
                  <button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/mute', 'POST', {muted: \${!r.muted}})">\${r.muted ? 'ミュート解除' : 'ミュート'}</button>\`
               : \`<button onclick="doAction('/api/rooms/\${r.id}/agent/join')">AI 再参加</button>\`}
-            \${r.activeRecording
-              ? \`<button class="danger" onclick="doAction('/api/rooms/\${r.id}/recording/stop')">録画/録音 停止</button>\`
+            \${r.recordingAttempt
+              ? recordingControls(r.recordingAttempt, term)
               : \`<button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'mp4'})">録画開始 (MP4)</button>
                  <button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'ogg'})">録音開始 (OGG)</button>\`}
             <button class="danger" onclick="doAction('/api/rooms/\${r.id}', 'DELETE')">会議室を終了</button>
@@ -463,9 +523,10 @@ const ADMIN_HTML = `<!doctype html>
       $('error').textContent = '';
       try {
         await api(path, method, body);
-        await refreshRooms();
       } catch (e) {
         $('error').textContent = e.message;
+      } finally {
+        await refreshRooms();
       }
     };
 
