@@ -48,8 +48,9 @@ export function createAdminApp(
   config: AppConfig,
   rooms: RoomManager,
   leaderStatus: LeaderStatus = ALWAYS_LEADER,
-  recoveryToken?: string,
+  configuredRecoveryToken?: string,
 ): Hono {
+  const recoveryToken = configuredRecoveryToken?.trim();
   const app = new Hono();
 
   app.get('/healthz', (c) =>
@@ -107,7 +108,7 @@ export function createAdminApp(
     const authorized = () => leaderStatus.isLeader() && (leaderStatus.term ?? 0) === term;
     if (action === 'clear') {
       const digest = (value: string) => createHash('sha256').update(value).digest();
-      if (!recoveryToken || recoveryToken.trim().length < 32 ||
+      if (!recoveryToken || recoveryToken.length < 32 ||
           !timingSafeEqual(digest(c.req.header('Authorization') ?? ''), digest('Bearer ' + recoveryToken))) {
         return c.json({ error: 'Operator authorization required.' }, 403);
       }

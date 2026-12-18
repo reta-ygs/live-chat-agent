@@ -773,6 +773,41 @@ describe('recording lifecycle', () => {
     expect(html).not.toContain('/clear');
   });
 
+  it.each([
+    ['plain', '', ''],
+    ['surrounding spaces', ' ', ' '],
+    ['trailing newline', '', '\n'],
+  ])('accepts the exact recovery credential with %s in configuration', async (_, prefix, suffix) => {
+    const { request, config, rooms, leader, id, token } = await pending();
+    const credential = token.replaceAll('-', '');
+    const app = createAdminApp(config, rooms, leader, prefix + credential + suffix);
+    expect((await request('check', { app })).status).toBe(200);
+    expect((await request('clear', { app, token: credential })).status).toBe(200);
+    expect(rooms.getRoom(id)?.recordingAttempt).toBeUndefined();
+  });
+
+  it.each(['whitespace only', 'short after trimming', 'incorrect credential', 'extra bearer space'])(
+    'denies recovery with %s without performing another lookup',
+    async (mode) => {
+      const { request, config, rooms, leader, id, token, queries } = await pending();
+      const credential = token.replaceAll('-', '');
+      let configured = credential;
+      let supplied = credential;
+      if (mode === 'whitespace only') configured = supplied = ' '.repeat(32);
+      if (mode === 'short after trimming') {
+        supplied = credential.slice(1);
+        configured = ' ' + supplied;
+      }
+      if (mode === 'incorrect credential') supplied = randomUUID().replaceAll('-', '');
+      if (mode === 'extra bearer space') supplied = ' ' + credential;
+      const app = createAdminApp(config, rooms, leader, configured);
+      expect((await request('check', { app })).status).toBe(200);
+      expect((await request('clear', { app, token: supplied })).status).toBe(403);
+      expect(rooms.getRoom(id)?.recordingAttempt?.mayClear).toBe(true);
+      expect(queries).toHaveLength(1);
+    },
+  );
+
   it('requires operator credentials, prior empty check and exact attestation on the admin leader', async () => {
     const { request, config, rooms, leader, stops, methods, id, rpc } = await pending();
     expect((await request('clear')).status).toBe(409);
