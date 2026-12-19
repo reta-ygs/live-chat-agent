@@ -1222,11 +1222,11 @@ describe('recording lifecycle', () => {
   });
 
   it.each([
-    ['success', 'standby', 'standby'],
-    ['success', 'offline', 'offline'],
-    ['failed', 'standby', 'action failed'],
-    ['failed', 'success', 'action failed'],
-  ])('handles %s action followed by %s refresh', async (action, refresh, expected) => {
+    ['success', 'standby'],
+    ['success', 'offline'],
+    ['failed', 'standby'],
+    ['failed', 'success'],
+  ])('handles %s action followed by %s refresh', async (action, refresh) => {
     const { config, rooms } = await setup();
     const page = await (await createAdminApp(config, rooms).request('/')).text();
     const script = page.split('<script>')[1].split('</script>')[0];
@@ -1247,7 +1247,9 @@ describe('recording lifecycle', () => {
       },
     });
     expect(requests).toEqual(['/action', '/api/rooms?recordings=1']);
-    expect(elements.error.textContent).toContain(expected);
+    expect(elements.error.textContent).toBe(action === 'failed' ? 'action failed' : '');
+    if (refresh === 'success') expect(elements.roomRefreshError.textContent).toBe('');
+    else expect(elements.roomRefreshError.textContent).toContain(refresh);
   });
 
   async function delayedDeletion(outcome: 'exact' | 'wrong-id' | 'wrong-path' | 'no-end') {
@@ -1358,7 +1360,7 @@ describe('recording lifecycle', () => {
     expect(stops).toEqual(['job-0']);
   });
 
-  it.each(['initial', 'periodic', 'config'])('recovers from a failed %s refresh without hiding action errors', async (mode) => {
+  async function dashboard(fetch: (path: string) => Promise<Response | undefined>) {
     const { config, rooms } = await setup();
     const admin = createAdminApp(config, rooms);
     const page = await (await admin.request('/')).text();
@@ -1369,24 +1371,31 @@ describe('recording lifecycle', () => {
     const element = (id: string) => elements[id] ??= {
       textContent: '', innerHTML: '', addEventListener: vi.fn(),
     };
-    let fail = mode !== 'periodic';
+    const window = {} as { doAction: (path: string) => Promise<void> };
     let tick!: () => Promise<void>;
     const context = createContext({
       document: { getElementById: element },
-      window: {},
+      window,
       setInterval: (refresh: () => Promise<void>, delay: number) => {
         expect(delay).toBe(5000);
         tick = refresh;
       },
       fetch: async (path: string) => {
-        if (fail && mode === 'config' && path === '/api/config') throw new Error('offline');
-        if (fail && path.startsWith('/api/rooms')) return Response.json({ error: 'standby' }, { status: 503 });
         if (path === '/api/recordings') return Response.json({ recordings: [] });
-        return admin.request(path);
+        return (await fetch(path)) ?? admin.request(path);
       },
     });
     await runInContext(script.slice(0, interval), context);
     runInContext(script.slice(interval), context);
+    return { element, tick, window };
+  }
+
+  it.each(['initial', 'periodic', 'config'])('recovers from a failed %s refresh without hiding action errors', async (mode) => {
+    let fail = mode !== 'periodic';
+    const { element, tick } = await dashboard(async path => {
+      if (fail && mode === 'config' && path === '/api/config') throw new Error('offline');
+      if (fail && path.startsWith('/api/rooms')) return Response.json({ error: 'standby' }, { status: 503 });
+    });
     if (mode === 'periodic') {
       expect(element('roomsContainer').innerHTML).toContain('meeting');
       element('error').textContent = 'action failed';
@@ -1401,4 +1410,193 @@ describe('recording lifecycle', () => {
     expect(element('roomRefreshError').textContent).toBe('');
     if (mode === 'periodic') expect(element('error').textContent).toBe('action failed');
   });
+
+  it('allows overdue recovery only while serving and rejects it during shutdown', async () => {
+    const { request, rooms, id, rows, active, stops, queries, rpc } = await pending();
+    const gate = Promise.withResolvers<void>();
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const lookup = Promise.withResolvers<Response>();
+    const list = rpc.list;
+    rpc.list = () => lookup.promise;
+    const deletion = rooms.deleteRoom(id);
+    await vi.advanceTimersByTimeAsync(12000);
+    expect(await deletion).toMatchObject({ stopState: 'unsent', timedOut: true });
+    lookup.resolve(Response.json({ items: [] }));
+    rpc.list = list;
+    await vi.advanceTimersByTimeAsync(0);
+    rows.push({ ...active, status: 'EGRESS_STARTING' });
+    expect((await request('check')).status).toBe(200);
+    const before = queries.length;
+    const shutdown = rooms.shutdown(() => gate.promise);
+    expect((await request('check')).status).toBe(409);
+    expect((await request('stop')).status).toBe(409);
+    expect(queries).toHaveLength(before);
+    gate.resolve();
+    expect(await shutdown).toHaveLength(1);
+    expect(stops).toEqual([]);
+  });
+
+  it.each(['EGRESS_FAILED', 'EGRESS_ACTIVE'])('revokes REC after contradictory %s evidence', async (status) => {
+    const { rooms, id, rows, stops, config } = await setup();
+    const admin = createAdminApp(config, rooms);
+    const { recordingAttempt } = await rooms.startRecording(id);
+    const check = () => rooms.recordingAction(recordingAttempt!.attemptId, 'check', () => true);
+    expect(await renderRooms(admin)).toContain('REC (MP4)');
+    const active = rows[0];
+    rows[0] = { ...active, status, endedAt: status === 'EGRESS_FAILED' ? '0' : '1' };
+    expect(await check()).toMatchObject({ state: 'unconfirmed', stopState: 'unsent' });
+    const html = await renderRooms(admin);
+    expect(html).not.toContain('REC (');
+    expect(html).toContain('未確認（MP4）');
+    await expect(rooms.startRecording(id)).rejects.toThrow();
+    rows[0] = active;
+    expect((await check()).state).toBe('active');
+    expect(await renderRooms(admin)).toContain('REC (MP4)');
+    expect(rooms.getRoom(id)?.recordings).toHaveLength(1);
+    expect(stops).toEqual([]);
+  });
+
+  it.each(['remove', 'stopAll', 'no recording'])('isolates reused room IDs during %s', async (mode) => {
+    const { rooms, id, rows, create, config, stops, queries } = await setup();
+    const admin = createAdminApp(config, rooms);
+    const remove = () => admin.request('/api/rooms/' + id, { method: 'DELETE' });
+    const first = (await rooms.startRecording(id)).recordingAttempt!.attemptId;
+    rows[0].status = 'EGRESS_STARTING';
+    expect((await remove()).status).toBe(202);
+    vi.spyOn(crypto, 'randomBytes').mockImplementationOnce(() => Buffer.from(id, 'base64url'));
+    expect((await create()).id).toBe(id);
+    const pendingIds = () => rooms.unresolvedRecordings().map(a => a.attemptId);
+    if (mode === 'no recording') {
+      expect((await remove()).status).toBe(200);
+      expect((await remove()).status).toBe(200);
+      expect(pendingIds()).toEqual([first]);
+      return;
+    }
+    const second = (await rooms.startRecording(id, 'ogg')).recordingAttempt!.attemptId;
+    rows[1].status = 'EGRESS_STARTING';
+    if (mode === 'stopAll') {
+      expect((await rooms.stopAll()).map(a => a.attemptId)).toEqual([first, second]);
+      expect(queries.map(q => q.egressId)).toEqual(['job-0', 'job-0', 'job-1']);
+    } else {
+      expect((await remove()).status).toBe(202);
+    }
+    expect(pendingIds()).toEqual([first, second]);
+    expect(await (await remove()).json()).toMatchObject({ unresolved: { attemptId: second } });
+    rows[1] = terminal(rows[1]);
+    expect((await rooms.recordingAction(second, 'check', () => true)).state).toBe('ended');
+    expect((await remove()).status).toBe(200);
+    expect(pendingIds()).toEqual([first]);
+    rows[0].status = 'EGRESS_ACTIVE';
+    expect((await rooms.recordingAction(first, 'check', () => true)).state).toBe('active');
+    await rooms.recordingAction(first, 'stop', () => true);
+    expect(stops).toEqual(['job-0']);
+    expect(pendingIds()).toEqual([]);
+  });
+
+  it('returns the original deletion result across overlapping generations', async () => {
+    const { rooms, id, create, rpc, rows, stops } = await setup();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const first = (await rooms.startRecording(id)).recordingAttempt!.attemptId;
+    rpc.stop = async () => {
+      entered.resolve();
+      await release.promise;
+      throw new Error('lost');
+    };
+    const deletion = rooms.deleteRoom(id);
+    await entered.promise;
+    vi.spyOn(crypto, 'randomBytes').mockImplementationOnce(() => Buffer.from(id, 'base64url'));
+    await create();
+    const second = (await rooms.startRecording(id)).recordingAttempt!.attemptId;
+    rows[1].status = 'EGRESS_STARTING';
+    expect((await rooms.deleteRoom(id))?.attemptId).toBe(second);
+    release.resolve();
+    expect((await deletion)?.attemptId).toBe(first);
+    rows[0] = terminal(rows[0]);
+    await rooms.recordingAction(first, 'check', () => true);
+    expect((await rooms.deleteRoom(id))?.attemptId).toBe(second);
+    expect(stops).toEqual(['job-0']);
+  });
+
+  it.each(['success', 'failure', 'detached'])('reports a term change after provider start (%s)', async (mode) => {
+    const { config, rooms, id, rpc, methods, stops } = await setup();
+    const leader = { enabled: true, identity: 'test', term: 1, isLeader: () => true };
+    const admin = createAdminApp(config, rooms, leader);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    rpc.start = async row => {
+      entered.resolve();
+      await release.promise;
+      if (mode === 'failure') throw new Error('lost');
+      return Response.json(row);
+    };
+    const response = admin.request('/api/rooms/' + id + '/recording/start', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    await entered.promise;
+    leader.term += 2;
+    const cleanup = mode === 'detached' ? rooms.stopAll() : undefined;
+    release.resolve();
+    const result = await response;
+    await cleanup;
+    expect(result.status).toBe(503);
+    expect(result.headers.has('Retry-After')).toBe(false);
+    expect((await result.json()).error).toMatch(/leadership changed.*do not retry/i);
+    expect(methods.filter(method => method === 'StartRoomCompositeEgress')).toHaveLength(1);
+    expect(stops).toEqual(cleanup ? ['job-0'] : []);
+  });
+
+  it('keeps rendering ordered polls slower than the refresh interval', async () => {
+    const slow = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()];
+    let calls = 0;
+    const { tick, element } = await dashboard(async path => {
+      if (!path.startsWith('/api/rooms')) return;
+      calls += 1;
+      if (calls > 1) return slow[calls - 2].promise;
+    });
+    const first = tick();
+    const second = tick();
+    slow[0].resolve(Response.json({ rooms: [{ title: 'first', recordings: [] }], unresolved: [] }));
+    await first;
+    const interim = element('roomsContainer').innerHTML;
+    slow[1].resolve(Response.json({ rooms: [{ title: 'second', recordings: [] }], unresolved: [] }));
+    await second;
+    expect(interim).toContain('first');
+    expect(element('roomsContainer').innerHTML).toContain('second');
+  });
+
+  it.each(['old list', 'old error', 'new error', 'action error'])(
+    'orders poll and action refreshes (%s)',
+    async mode => {
+      const old = Promise.withResolvers<Response>();
+      const list = (title: string, retry = false) => Response.json({
+        rooms: [{ title, recordings: [] }], term: 1,
+        unresolved: retry ? [{ format: 'mp4', stopState: 'rejected', retryId: 'expired' }] : [],
+      });
+      let calls = 0;
+      const { element, tick, window } = await dashboard(async path => {
+        if (path === '/action') return mode === 'action error'
+          ? Response.json({ error: 'denied' }, { status: 409 }) : Response.json({ ok: true });
+        if (!path.startsWith('/api/rooms')) return;
+        if (++calls === 1) return list('original');
+        if (calls === 2) return old.promise;
+        if (calls === 3 && (mode === 'new error' || mode === 'action error')) throw new Error('offline');
+        return list('updated');
+      });
+      const poll = tick();
+      await window.doAction('/action');
+      if (mode === 'old error') old.reject(new Error('late'));
+      else old.resolve(list('stale', true));
+      await poll;
+      const failed = mode === 'new error' || mode === 'action error';
+      expect(element('roomsContainer').innerHTML).toContain(failed ? 'original' : 'updated');
+      expect(element('pendingRecordings').innerHTML).toBe('');
+      expect(element('roomRefreshError').textContent.includes('offline')).toBe(failed);
+      expect(element('roomRefreshError').textContent).not.toContain('late');
+      await tick();
+      expect(element('roomsContainer').innerHTML).toContain('updated');
+      expect(element('roomRefreshError').textContent).toBe('');
+      expect(element('error').textContent).toBe(mode === 'action error' ? 'denied' : '');
+    },
+  );
 });

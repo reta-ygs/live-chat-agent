@@ -136,7 +136,11 @@ export class RecordingAttempt {
         this.stopState = 'accepted';
         this.cancelled = true;
       }
-      if (!this.live(current) || this.stopState !== 'unsent') return;
+      if (!this.live(current) || current.endedAt !== 0n || this.stopState !== 'unsent') {
+        this.observedActive = false;
+        this.uncertain = true;
+        return;
+      }
       return this.observe(current);
     } finally {
       this.busy = false;

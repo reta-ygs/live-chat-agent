@@ -192,15 +192,21 @@ export function createAdminApp(
   });
 
   app.post('/api/rooms/:id/recording/start', async (c) => {
+    const term = leaderStatus.term;
+    const authorized = () => leaderStatus.isLeader() && term === leaderStatus.term;
+    const body: { format?: string } = await c.req.json<{ format?: string }>().catch(() => ({}));
+    if (!authorized()) {
+      c.header('Retry-After', '2');
+      return c.json({ error: 'Leadership changed. Recording was not started.' }, 503);
+    }
+    const changed = () => c.json({
+      error: 'Leadership changed. Recording start unconfirmed. Do not retry. Check the original request.',
+    }, 503);
     try {
-      const term = leaderStatus.term;
-      const body: { format?: string } = await c.req.json<{ format?: string }>().catch(() => ({}));
-      if (!leaderStatus.isLeader() || term !== leaderStatus.term) {
-        c.header('Retry-After', '2');
-        return c.json({ error: 'Leadership changed. Recording was not started.' }, 503);
-      }
-      return c.json(await rooms.startRecording(c.req.param('id'), body.format));
+      const room = await rooms.startRecording(c.req.param('id'), body.format);
+      return authorized() ? c.json(room) : changed();
     } catch (err) {
+      if (!authorized()) return changed();
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
@@ -478,8 +484,30 @@ const ADMIN_HTML = `<!doctype html>
       </div>\`;
     }
 
-    async function refreshRooms() {
-      const { rooms, unresolved, term } = await api('/api/rooms?recordings=1', 'GET');
+    let roomRequest = 0;
+    let latestRoomResult = 0;
+
+    function showRoomRefreshError(e) {
+      $('roomRefreshError').textContent = '会議室一覧を更新できませんでした（' + (e?.message || String(e)) + '）';
+    }
+
+    async function refreshRooms(afterAction = false) {
+      const request = ++roomRequest;
+      if (afterAction) latestRoomResult = request;
+      try {
+        const data = await api('/api/rooms?recordings=1', 'GET');
+        if (request < latestRoomResult) return;
+        latestRoomResult = request;
+        renderRooms(data);
+        $('roomRefreshError').textContent = '';
+      } catch (e) {
+        if (request < latestRoomResult) return;
+        latestRoomResult = request;
+        showRoomRefreshError(e);
+      }
+    }
+
+    function renderRooms({ rooms, unresolved, term }) {
       $('pendingRecordings').innerHTML = unresolved.length
         ? '<div class="card"><h2>削除後の録画・録音（未確認）</h2>' + unresolved.map(a => recordingControls(a, term)).join('') + '</div>'
         : '';
@@ -530,11 +558,7 @@ const ADMIN_HTML = `<!doctype html>
       } catch (e) {
         $('error').textContent = e.message;
       }
-      try {
-        await refreshRooms();
-      } catch (e) {
-        if (!$('error').textContent) $('error').textContent = e.message;
-      }
+      await refreshRooms(true);
     };
 
     window.sendSay = async (id) => {
@@ -560,7 +584,7 @@ const ADMIN_HTML = `<!doctype html>
           enableScreenVision: $('screenVision').checked,
         });
         $('title').value = '';
-        await refreshRooms();
+        await refreshRooms(true);
       } catch (e) {
         $('error').textContent = e.message;
       } finally {
@@ -637,9 +661,8 @@ const ADMIN_HTML = `<!doctype html>
         } else {
           await refreshRooms();
         }
-        $('roomRefreshError').textContent = '';
       } catch (e) {
-        $('roomRefreshError').textContent = '会議室一覧を更新できませんでした（' + (e?.message || String(e)) + '）';
+        if (!cfg) showRoomRefreshError(e);
       }
     }
 
