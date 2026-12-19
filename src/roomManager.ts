@@ -435,13 +435,18 @@ export class RoomManager {
     room.agent.sendText(trimmed);
   }
 
-  async startRecording(id: string, rawFormat?: string): Promise<RoomSummary> {
+  async startRecording(
+    id: string,
+    rawFormat?: string,
+    onDispatch?: (attemptId: string) => void,
+  ): Promise<RoomSummary> {
     const room = this.rooms.get(id);
     if (!room || room.deleting || this.stopping) throw new Error('Room not available.');
     if (room.recording) throw new Error('Check the existing recording before starting another.');
     const format: RecordingFormat = isRecordingFormat(rawFormat) ? rawFormat : 'mp4';
     const attempt = this.recorder.startRecording(room.roomName, format, room.recordingHistory);
     room.recording = attempt;
+    onDispatch?.(attempt.attemptId);
     try {
       const info = await attempt.started;
       if (attempt.cancelled || room.recording !== attempt || this.rooms.get(id) !== room || this.stopping) {
@@ -492,7 +497,7 @@ export class RoomManager {
       : this.unresolved.get(attemptId)?.attempt === attempt);
     if (!valid() || this.drains.has(attempt)) throw new Error('Recording operation changed.');
     if (action === 'stop') {
-      await attempt.stop(valid, false, retryId);
+      await attempt.stop({ automatic: false, valid, retryId });
     } else {
       const info = await attempt.check(valid, action === 'clear');
       if (info && room && valid() && !room.activeRecording) {
@@ -555,10 +560,12 @@ export class RoomManager {
     const now = performance.now();
     const until = this.shutdownDeadline ?? now + RECORDING_DRAIN_MS;
     let timer: NodeJS.Timeout | undefined;
-    const valid = () => !expired && performance.now() < until && this.unresolved.get(attempt.attemptId)?.attempt === attempt;
+    const revision = attempt.revision;
+    const ownsAttempt = () => attempt.revision === revision && this.unresolved.get(attempt.attemptId)?.attempt === attempt;
+    const valid = () => ownsAttempt() && !expired && performance.now() < until;
     try {
       if (now >= until) throw new Error('Recording cleanup deadline exceeded.');
-      const cleanup = attempt.stop(valid, true);
+      const cleanup = attempt.stop({ automatic: true, valid, ownsAttempt });
       await Promise.race([cleanup, new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           expired = true;

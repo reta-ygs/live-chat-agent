@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
+import { EgressClient } from 'livekit-server-sdk';
 import crypto, { randomUUID } from 'node:crypto';
 import { createContext, runInContext, runInNewContext } from 'node:vm';
 import { createAdminApp, createPublicApp } from '../src/server.js';
 import { loadConfig } from '../src/config.js';
 import { KubernetesLeaseLeaderElection } from '../src/leaderElection.js';
 import { LiveKitAgentSession } from '../src/livekit/agentSession.js';
+import { RecordingService } from '../src/livekit/recordingService.js';
 import { RoomManager } from '../src/roomManager.js';
 
 type Row = {
@@ -1216,7 +1218,9 @@ describe('recording lifecycle', () => {
     leader.term += 2;
     const response = await start;
     expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({ error: expect.any(String) });
+    const body = await response.json();
+    expect(body.error).toMatch(/not started/i);
+    expect(body).not.toHaveProperty('attemptId');
     expect(methods).toEqual([]);
     expect(rooms.getRoom(id)?.recordingAttempt).toBeUndefined();
   });
@@ -1518,8 +1522,8 @@ describe('recording lifecycle', () => {
     expect(stops).toEqual(['job-0']);
   });
 
-  it.each(['success', 'failure', 'detached'])('reports a term change after provider start (%s)', async (mode) => {
-    const { config, rooms, id, rpc, methods, stops } = await setup();
+  it.each(['success', 'failure', 'detached', 'replacement'])('reports a term change after provider start (%s)', async (mode) => {
+    const { config, rooms, id, create, rpc, rows, methods, stops } = await setup();
     const leader = { enabled: true, identity: 'test', term: 1, isLeader: () => true };
     const admin = createAdminApp(config, rooms, leader);
     const entered = Promise.withResolvers<void>();
@@ -1535,14 +1539,26 @@ describe('recording lifecycle', () => {
     });
     await entered.promise;
     leader.term += 2;
-    const cleanup = mode === 'detached' ? rooms.stopAll() : undefined;
+    const attemptId = rooms.getRoom(id)!.recordingAttempt!.attemptId;
+    expect(rows[0].roomComposite.fileOutputs[0].filepath).toContain(attemptId);
+    const cleanup = mode === 'detached' ? rooms.stopAll() : mode === 'replacement' ? rooms.deleteRoom(id) : undefined;
+    if (mode === 'replacement') {
+      vi.spyOn(crypto, 'randomBytes').mockImplementationOnce(() => Buffer.from(id, 'base64url'));
+      expect((await create()).id).toBe(id);
+      rpc.start = async row => Response.json(row);
+      const next = await rooms.startRecording(id);
+      expect(next.recordingAttempt!.attemptId).not.toBe(attemptId);
+    }
     release.resolve();
     const result = await response;
     await cleanup;
     expect(result.status).toBe(503);
     expect(result.headers.has('Retry-After')).toBe(false);
-    expect((await result.json()).error).toMatch(/leadership changed.*do not retry/i);
-    expect(methods.filter(method => method === 'StartRoomCompositeEgress')).toHaveLength(1);
+    expect(await result.json()).toMatchObject({
+      error: expect.stringMatching(/leadership changed.*do not retry/i), attemptId,
+    });
+    expect(methods.filter(method => method === 'StartRoomCompositeEgress')).toHaveLength(mode === 'replacement' ? 2 : 1);
+    expect(rows.filter(row => row.roomComposite.fileOutputs[0].filepath.includes(attemptId))).toHaveLength(1);
     expect(stops).toEqual(cleanup ? ['job-0'] : []);
   });
 
@@ -1599,4 +1615,99 @@ describe('recording lifecycle', () => {
       expect(element('error').textContent).toBe(mode === 'action error' ? 'denied' : '');
     },
   );
+
+  it.each([
+    'delete', 'list', 'wrong-id', 'wrong-output', 'no-end', 'active', 'ending', 'replacement',
+    'invalidated', 'follow-up', 'follow-up-active', 'follow-up-invalidated',
+  ])(
+    'handles late cleanup lookup evidence (%s)',
+    async mode => {
+      const { rooms, id, config, create, rpc, rows, queries, stops } = await setup();
+      const leader = { enabled: true, identity: 'test', term: 1, isLeader: () => true };
+      const admin = createAdminApp(config, rooms, leader);
+      const remove = () => admin.request('/api/rooms/' + id, { method: 'DELETE' });
+      const list = async () => (await (await admin.request('/api/rooms?recordings=1')).json()).unresolved;
+      const starts = vi.spyOn(RecordingService.prototype, 'startRecording');
+      const first = (await rooms.startRecording(id)).recordingAttempt!.attemptId;
+      const response = Promise.withResolvers<Response>();
+      const followUp = mode.startsWith('follow-up');
+      const listNow = rpc.list;
+      rpc.stop = async row => Response.json({ ...row, status: 'EGRESS_ENDING' });
+      rpc.list = items => followUp && !stops.length ? listNow(items) : response.promise;
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      const deletion = remove();
+      await vi.advanceTimersByTimeAsync(12000);
+      const pending = await deletion;
+      expect(pending.status).toBe(202);
+      expect(await pending.json()).toMatchObject({ unresolved: { attemptId: first, timedOut: true } });
+      expect(queries).toHaveLength(followUp ? 2 : 1);
+      const result = terminal(rows[0]);
+      if (mode === 'wrong-id') result.egressId = 'other';
+      if (mode === 'wrong-output') result.roomComposite = { ...result.roomComposite, fileOutputs: [{ filepath: 'other' }] };
+      if (mode === 'no-end') delete result.endedAt;
+      if (mode.endsWith('invalidated')) starts.mock.results[0].value.revision++;
+      if (mode.endsWith('active') || mode === 'ending') {
+        result.status = mode === 'ending' ? 'EGRESS_ENDING' : 'EGRESS_ACTIVE';
+        delete result.endedAt;
+      }
+      let replacement: string | undefined;
+      if (mode === 'replacement') {
+        leader.term += 2;
+        vi.spyOn(crypto, 'randomBytes').mockImplementationOnce(() => Buffer.from(id, 'base64url'));
+        expect((await create()).id).toBe(id);
+        replacement = (await rooms.startRecording(id, 'ogg')).recordingAttempt!.attemptId;
+        rows[1].status = 'EGRESS_STARTING';
+        rpc.list = listNow;
+        expect((await remove()).status).toBe(202);
+      }
+      const before = queries.length;
+      response.resolve(Response.json({ items: [result] }));
+      await vi.advanceTimersByTimeAsync(2000);
+      if (mode === 'list') expect(await list()).toEqual([]);
+      const retired = mode === 'list' || mode === 'delete' || mode === 'follow-up';
+      const repeated = await remove();
+      expect(repeated.status).toBe(retired ? 200 : 202);
+      const expected = { attemptId: replacement ?? first, stopState: followUp ? 'accepted' : 'unsent' };
+      if (!retired) expect(await repeated.json()).toMatchObject({ unresolved: expected });
+      expect(await list()).toMatchObject(retired ? [] : [expected]);
+      expect(queries).toHaveLength(before);
+      expect(stops).toEqual(followUp ? ['job-0'] : []);
+    },
+  );
+
+  it.each([11999, 12000, 12001])('checks the stop deadline after selection at %i ms', async elapsed => {
+    const { rooms, id, queries, stops } = await setup();
+    await rooms.startRecording(id);
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const list = EgressClient.prototype.listEgress;
+    vi.spyOn(EgressClient.prototype, 'listEgress').mockImplementationOnce(async function (this: EgressClient, options) {
+      const [row] = await list.call(this, options);
+      const { endedAt } = row;
+      Object.defineProperty(row, 'endedAt', {
+        get() {
+          now = elapsed;
+          return endedAt;
+        },
+      });
+      return [row];
+    });
+    const pending = await rooms.deleteRoom(id);
+    expect(now).toBe(elapsed);
+    expect(stops).toEqual(elapsed < 12000 ? ['job-0'] : []);
+    expect(queries).toHaveLength(1);
+    if (elapsed < 12000) expect(pending).toBeUndefined();
+    else expect(pending).toMatchObject({ stopState: 'unsent', timedOut: true });
+  });
+
+  it('displays the original attempt ID from a start error across dashboard refreshes', async () => {
+    const attemptId = randomUUID();
+    const { window, tick, element } = await dashboard(async path => {
+      if (path === '/start') return Response.json({ error: 'Do not retry.', attemptId }, { status: 503 });
+    });
+    await window.doAction('/start');
+    await tick();
+    expect(element('error').textContent).toContain('Do not retry.');
+    expect(element('error').textContent).toContain(attemptId);
+  });
 });

@@ -199,11 +199,15 @@ export function createAdminApp(
       c.header('Retry-After', '2');
       return c.json({ error: 'Leadership changed. Recording was not started.' }, 503);
     }
+    let attemptId: string | undefined;
     const changed = () => c.json({
+      attemptId,
       error: 'Leadership changed. Recording start unconfirmed. Do not retry. Check the original request.',
     }, 503);
     try {
-      const room = await rooms.startRecording(c.req.param('id'), body.format);
+      const room = await rooms.startRecording(c.req.param('id'), body.format, id => {
+        attemptId = id;
+      });
       return authorized() ? c.json(room) : changed();
     } catch (err) {
       if (!authorized()) return changed();
@@ -462,7 +466,10 @@ const ADMIN_HTML = `<!doctype html>
         body: body ? JSON.stringify(body) : undefined,
       });
       const data = await res.json();
-      if (!res.ok || data.ok === false) throw new Error(data.error || 'Request failed');
+      if (!res.ok || data.ok === false) {
+        const message = data.error || 'Request failed';
+        throw new Error(data.attemptId ? message + ' 操作 ID　' + data.attemptId : message);
+      }
       return data;
     }
 

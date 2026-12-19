@@ -11,6 +11,10 @@ const terminal = new Set([
 
 export type RecordingSummary = ReturnType<RecordingAttempt['summary']>;
 
+type StopRequest =
+  | { automatic: true; valid: () => boolean; ownsAttempt: () => boolean }
+  | { automatic: false; valid: () => boolean; retryId?: string };
+
 export class RecordingAttempt {
   readonly started: Promise<RecordingInfo | undefined>;
   closed = false;
@@ -131,6 +135,7 @@ export class RecordingAttempt {
       }
       if (clear) throw new Error('Cannot confirm an absent recording.');
       const current = this.select(rows);
+      this.id = current.egressId;
       if (this.finish(current)) return;
       if (current.status === EgressStatus.EGRESS_ENDING) {
         this.stopState = 'accepted';
@@ -214,12 +219,13 @@ export class RecordingAttempt {
     ) {
       throw new Error('Recording identity unconfirmed.');
     }
-    this.id = matches[0].egressId;
     return matches[0];
   }
 
-  stop(valid: () => boolean, automatic = false, retryId?: string): Promise<void> {
+  stop(request: StopRequest): Promise<void> {
+    const { automatic, valid } = request;
     if (!automatic) {
+      const { retryId } = request;
       if (this.inFlight) return Promise.reject(new Error('Recording operation busy.'));
       if (this.stopState === 'rejected' ? !retryId || retryId !== this.retryId : retryId !== undefined)
         return Promise.reject(new Error('Refresh recording status.'));
@@ -230,11 +236,11 @@ export class RecordingAttempt {
     this.checkedHistory = undefined;
     if (automatic && this.checking) {
       return this.checking.catch((error) => {
-        if (valid() && this.stopState === 'unsent' && !this.closed) return this.stop(valid, true);
+        if (valid() && this.stopState === 'unsent' && !this.closed) return this.stop(request);
         throw error;
       });
     }
-    this.checking ??= this.reconcile(valid, automatic)
+    this.checking ??= this.reconcile(request)
       .catch(() => {
         if (this.stopState === 'rejected') throw new Error('Stop denied. Verify permissions before retrying.');
         throw new Error('Recording stop unconfirmed. Check the recording again.');
@@ -245,20 +251,34 @@ export class RecordingAttempt {
     return this.checking;
   }
 
-  private async reconcile(valid: () => boolean, automatic: boolean): Promise<void> {
+  private async lookupOpenJob(request: StopRequest): Promise<EgressInfo | undefined> {
+    if (!request.valid()) throw new Error('Recording operation changed.');
+    const rows = await this.list();
+    const ownsAttempt = request.automatic ? request.ownsAttempt : request.valid;
+    if (!ownsAttempt()) throw new Error('Recording operation changed.');
+    const current = this.select(rows);
+    if (this.finish(current)) {
+      this.id = current.egressId;
+      return;
+    }
+    if (!request.valid()) throw new Error('Recording operation changed.');
+    this.id = current.egressId;
+    return current;
+  }
+
+  private async reconcile(request: StopRequest): Promise<void> {
     await this.started.catch(() => {});
     if (this.closed) return;
-    if (!valid()) throw new Error('Recording operation changed.');
-    const rows = await this.list();
-    if (!valid()) throw new Error('Recording operation changed.');
-    const current = this.select(rows);
-    if (this.finish(current)) return;
+    const current = await this.lookupOpenJob(request);
+    if (!current) return;
+    const { automatic, valid } = request;
     if (current.status === EgressStatus.EGRESS_ENDING) this.stopState = 'accepted';
     if (
       (this.stopState === 'unsent' || (!automatic && this.stopState === 'rejected')) &&
       current.status === EgressStatus.EGRESS_ACTIVE && current.endedAt === 0n &&
       (!automatic || !this.timedOut)
     ) {
+      if (!valid()) throw new Error('Recording operation changed.');
       this.stopState = 'unknown';
       this.retryId = undefined;
       const result = await this.commandClient.stopEgress(current.egressId).catch((error) => {
@@ -272,10 +292,9 @@ export class RecordingAttempt {
       this.stopState = 'accepted';
       if (this.finish(result)) return;
     }
-    if (!valid() || this.stopState !== 'accepted') throw new Error('Recording stop unconfirmed.');
-    if (this.finish(this.select(await this.list()))) return;
+    if (this.stopState !== 'accepted') throw new Error('Recording stop unconfirmed.');
+    if (!(await this.lookupOpenJob(request))) return;
     await new Promise((resolve) => setTimeout(resolve, 500));
-    if (!valid() || !this.finish(this.select(await this.list())))
-      throw new Error('Recording is not terminal.');
+    if (await this.lookupOpenJob(request)) throw new Error('Recording is not terminal.');
   }
 }
