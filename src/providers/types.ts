@@ -7,6 +7,7 @@ export interface RealtimeProviderOptions {
   model: string;
   voice: string;
   systemInstruction: string;
+  speechEagerness?: 'low' | 'medium';
   allowInterruption: boolean;
   silenceDurationMs: number;
   prefixPaddingMs: number;

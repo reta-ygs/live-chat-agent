@@ -42,6 +42,15 @@ describe('loadConfig', () => {
     expect(resolveVoiceForProvider('openai', 'unknown', cfg)).toBe('marin');
   });
 
+  it('keeps Live and Realtime voice choices and credentials separate from Gemini', () => {
+    const cfg = loadConfig({ OPENAI_API_KEY: 'key', DEFAULT_PROVIDER: 'openai-live' });
+    expect(cfg.defaultProvider).toBe('openai-live');
+    expect(resolveVoiceForProvider('openai-live', 'marin', cfg)).toBe('harema');
+    expect(resolveVoiceForProvider('openai', 'shida', cfg)).toBe('marin');
+    expect(() => loadConfig({ GEMINI_API_KEY: 'key', DEFAULT_PROVIDER: 'openai-live' }))
+      .toThrow('OPENAI_API_KEY');
+  });
+
   it('appends custom prompt to mode preset', () => {
     const prompt = buildSystemInstruction('facilitator', '設計レビュー');
     expect(prompt).toContain('ファシリテーター');
