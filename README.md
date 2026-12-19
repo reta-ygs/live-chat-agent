@@ -1,6 +1,7 @@
 # live-chat-agent
 
-LiveKit ベースのオンラインミーティング AI エージェントです。Gemini Live API / OpenAI Realtime API と低遅延で音声会話でき、画面共有の読み取りと Cloudflare R2 への録画（MP4）・録音（OGG）に対応します。
+LiveKit ベースのオンラインミーティング AI エージェントです。
+Gemini Live API / OpenAI Realtime API / OpenAI Live API と低遅延で音声会話でき、画面共有の読み取りと Cloudflare R2 への録画（MP4）・録音（OGG）に対応します。
 
 ## 構成
 
@@ -11,6 +12,7 @@ LiveKit ベースのオンラインミーティング AI エージェントで�
 - **AI Agent (`src/livekit/agentSession.ts`)**:
   - `@livekit/rtc-node` でルームへ直接参加（ブラウザ・PulseAudio 不要）
   - `gemini`: Gemini Live API（16kHz in / 24kHz out + 画面共有 JPEG フレーム送信）
+  - `openai-live`: GPT-Live-1.2（全二重の音声会話、24kHz 入出力）
   - `openai`: OpenAI Realtime API（24kHz in / 24kHz out）
 - **録画・録音 (`src/livekit/recordingService.ts`)**:
   - LiveKit Egress (`startRoomCompositeEgress`) で Cloudflare R2 へ MP4 / OGG を直接出力
@@ -36,3 +38,18 @@ Kubernetes では Workload Identity Federation の外部アカウント設定を
 取得失敗時は起動を中止します。
 キーの更新後はプロセスを再起動してください。
 ローカルでは `GEMINI_SECRET_RESOURCE` を省略して `GEMINI_API_KEY` を利用できます。
+
+### GPT-Live-1.2 で日本語の会議に参加する
+
+`OPENAI_API_KEY` を設定すると、管理画面で会議室ごとに「GPT-Live-1.2」を選べます。
+Gemini の認証も設定済みの場合、既定は Gemini Live 1 のままです。
+日本語の声は `harema`（既定）と `shida` から選択できます。
+OpenAI Realtime のモデルや音声の設定は引き継ぎません。
+
+雑談とファシリテーターでは `speech_eagerness` を `medium`、アシスタントでは `low` にして発言を待つ時間を長めに取ります。
+割り込みの判断はモデルが行います。
+参加者の音声はミックスして送信します。
+AI による画面共有の読み取りと参加後の手動テキスト指示は利用できません。
+
+[音声セッションの料金](https://developers.openai.com/api/docs/models/gpt-live-1.2)は接続時間に応じて発生し、要約などを委譲した場合はバックエンドの `gpt-6-luna` の利用料もかかります。
+ミュート中も接続は続くため、使い終わったら管理画面で AI を退出させてください。

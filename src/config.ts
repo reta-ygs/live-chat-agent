@@ -1,6 +1,6 @@
 import 'dotenv/config';
 
-export const PROVIDER_OPTIONS = ['gemini', 'gemini-duplex', 'openai'] as const;
+export const PROVIDER_OPTIONS = ['gemini', 'gemini-duplex', 'openai', 'openai-live'] as const;
 export type VoiceProvider = (typeof PROVIDER_OPTIONS)[number];
 
 export const BOT_MODES = ['casual', 'facilitator', 'assistant'] as const;
@@ -33,9 +33,11 @@ export const OPENAI_VOICE_OPTIONS = [
   'verse',
 ] as const;
 
+export const OPENAI_LIVE_VOICE_OPTIONS = ['harema', 'shida'] as const;
+
 export type GeminiVoice = (typeof GEMINI_VOICE_OPTIONS)[number];
 export type OpenAIVoice = (typeof OPENAI_VOICE_OPTIONS)[number];
-export type VoiceName = GeminiVoice | OpenAIVoice;
+export type VoiceName = GeminiVoice | OpenAIVoice | (typeof OPENAI_LIVE_VOICE_OPTIONS)[number];
 
 export interface ModePreset {
   label: string;
@@ -140,7 +142,20 @@ export function isRecordingFormat(value: string | undefined | null): value is Re
   return value !== undefined && value !== null && (RECORDING_FORMATS as readonly string[]).includes(value);
 }
 
+export function supportsScreenVision(provider: VoiceProvider): boolean {
+  return provider === 'gemini' || provider === 'gemini-duplex';
+}
+
+export function supportsTextInput(provider: VoiceProvider): boolean {
+  return provider === 'gemini' || provider === 'openai';
+}
+
+function isOpenAI(provider: VoiceProvider): boolean {
+  return provider === 'openai' || provider === 'openai-live';
+}
+
 export function getVoiceOptionsForProvider(provider: VoiceProvider): readonly VoiceName[] {
+  if (provider === 'openai-live') return OPENAI_LIVE_VOICE_OPTIONS;
   return provider === 'openai' ? OPENAI_VOICE_OPTIONS : GEMINI_VOICE_OPTIONS;
 }
 
@@ -154,14 +169,16 @@ export function resolveVoiceForProvider(
   if (trimmed && (options as readonly string[]).includes(trimmed)) {
     return trimmed as VoiceName;
   }
+  if (provider === 'openai-live') return OPENAI_LIVE_VOICE_OPTIONS[0];
   return provider === 'openai' ? config.defaultOpenaiVoice : config.defaultGeminiVoice;
 }
 
 export function getApiKeyForProvider(provider: VoiceProvider, config: AppConfig): string | undefined {
-  return provider === 'openai' ? config.openaiApiKey : config.geminiApiKey;
+  return isOpenAI(provider) ? config.openaiApiKey : config.geminiApiKey;
 }
 
 export function getModelForProvider(provider: VoiceProvider, config: AppConfig): string {
+  if (provider === 'openai-live') return 'gpt-live-1.2';
   if (provider === 'gemini-duplex') return 'gemini-live-duplex-1';
   return provider === 'openai' ? config.openaiModel : config.geminiModel;
 }
@@ -198,11 +215,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
         `DEFAULT_PROVIDER must be one of ${PROVIDER_OPTIONS.join(', ')} (got "${rawDefaultProvider}").`,
       );
     }
-    if (rawDefaultProvider !== 'openai' && !geminiApiKey) {
+    if (!isOpenAI(rawDefaultProvider) && !geminiApiKey) {
       throw new Error('Gemini requires GEMINI_API_KEY or GEMINI_SECRET_RESOURCE.');
     }
-    if (rawDefaultProvider === 'openai' && !openaiApiKey) {
-      throw new Error('DEFAULT_PROVIDER is "openai" but OPENAI_API_KEY is not set.');
+    if (isOpenAI(rawDefaultProvider) && !openaiApiKey) {
+      throw new Error(`DEFAULT_PROVIDER is "${rawDefaultProvider}" but OPENAI_API_KEY is not set.`);
     }
     defaultProvider = rawDefaultProvider;
   } else {

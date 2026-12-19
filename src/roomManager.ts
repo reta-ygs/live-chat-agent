@@ -8,6 +8,8 @@ import {
   isRecordingFormat,
   isVoiceProvider,
   resolveVoiceForProvider,
+  supportsScreenVision,
+  supportsTextInput,
   type AppConfig,
   type BotMode,
   type RecordingFormat,
@@ -52,6 +54,7 @@ export interface RoomSummary {
   muted: boolean;
   screenVisionEnabled: boolean;
   supportsScreenVision: boolean;
+  supportsTextInput: boolean;
   activeRecording?: RecordingInfo;
   recordingAttempt?: RecordingSummary;
   recordings: RecordingInfo[];
@@ -162,7 +165,7 @@ export class RoomManager {
       mode,
       botName,
       customPrompt: req.customPrompt?.trim() || undefined,
-      enableScreenVision: Boolean(req.enableScreenVision),
+      enableScreenVision: supportsScreenVision(provider) && Boolean(req.enableScreenVision),
       agent: null,
       pendingAgent: null,
       pendingJoin: null,
@@ -289,6 +292,7 @@ export class RoomManager {
         model: room.model,
         voice: room.voice,
         systemInstruction: buildSystemInstruction(room.mode, room.customPrompt),
+        speechEagerness: room.mode === 'assistant' ? 'low' : 'medium',
         allowInterruption: this.config.allowInterruption,
         silenceDurationMs: this.config.silenceDurationMs,
         prefixPaddingMs: this.config.prefixPaddingMs,
@@ -421,15 +425,18 @@ export class RoomManager {
   setScreenVision(id: string, enabled: boolean): RoomSummary {
     const room = this.rooms.get(id);
     if (!room) throw new Error('Room not found.');
-    room.enableScreenVision = enabled;
+    if (enabled && !supportsScreenVision(room.provider)) {
+      throw new Error('Provider does not support video frames.');
+    }
     room.agent?.setScreenVision(enabled);
+    room.enableScreenVision = enabled;
     return this.toSummary(room);
   }
 
   sendText(id: string, text: string): void {
     const room = this.rooms.get(id);
     if (!room?.agent) throw new Error('AI agent is not active in this room.');
-    if (room.provider === 'gemini-duplex') throw new Error('Duplex does not support text input.');
+    if (!supportsTextInput(room.provider)) throw new Error('Provider does not support text input.');
     const trimmed = text.trim();
     if (!trimmed) throw new Error('Text cannot be empty.');
     room.agent.sendText(trimmed);
@@ -708,7 +715,8 @@ export class RoomManager {
       agentConnected: room.agent !== null,
       muted: room.agent?.isMuted() ?? false,
       screenVisionEnabled: room.agent?.isScreenVisionEnabled() ?? room.enableScreenVision,
-      supportsScreenVision: room.provider !== 'openai',
+      supportsScreenVision: supportsScreenVision(room.provider),
+      supportsTextInput: supportsTextInput(room.provider),
       activeRecording: room.activeRecording ?? undefined,
       recordingAttempt: room.recording?.summary(),
       recordings: room.recordings,

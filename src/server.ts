@@ -2,9 +2,12 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   BOT_MODES,
-  GEMINI_VOICE_OPTIONS,
+  getApiKeyForProvider,
+  getVoiceOptionsForProvider,
   MODE_PRESETS,
-  OPENAI_VOICE_OPTIONS,
+  PROVIDER_OPTIONS,
+  resolveVoiceForProvider,
+  supportsScreenVision,
   type AppConfig,
 } from './config.js';
 import type { CreateRoomRequest, RoomManager } from './roomManager.js';
@@ -65,10 +68,7 @@ export function createAdminApp(
   attachReadinessAndLeaderGuard(app, leaderStatus);
 
   app.get('/api/config', (c) => {
-    const availableProviders = [
-      ...(config.geminiApiKey ? (['gemini', 'gemini-duplex'] as const) : []),
-      ...(config.openaiApiKey ? (['openai'] as const) : []),
-    ];
+    const availableProviders = PROVIDER_OPTIONS.filter(p => getApiKeyForProvider(p, config));
     return c.json({
       publicBaseUrl: config.publicBaseUrl,
       livekitConfigured: rooms.isLiveKitConfigured(),
@@ -82,16 +82,9 @@ export function createAdminApp(
         label: MODE_PRESETS[id].label,
         description: MODE_PRESETS[id].description,
       })),
-      voices: {
-        gemini: GEMINI_VOICE_OPTIONS,
-        'gemini-duplex': GEMINI_VOICE_OPTIONS,
-        openai: OPENAI_VOICE_OPTIONS,
-      },
-      defaultVoices: {
-        gemini: config.defaultGeminiVoice,
-        'gemini-duplex': config.defaultGeminiVoice,
-        openai: config.defaultOpenaiVoice,
-      },
+      voices: Object.fromEntries(PROVIDER_OPTIONS.map(p => [p, getVoiceOptionsForProvider(p)])),
+      defaultVoices: Object.fromEntries(PROVIDER_OPTIONS.map(p => [p, resolveVoiceForProvider(p, null, config)])),
+      screenVisionProviders: availableProviders.filter(supportsScreenVision),
     });
   });
 
@@ -367,7 +360,7 @@ const ADMIN_HTML = `<!doctype html>
     button.secondary { background: var(--border); color: var(--fg); }
     button.danger { background: var(--danger); }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .checkbox { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 0.9rem; }
+    .checkbox:not([hidden]) { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 0.9rem; }
     .checkbox input { width: auto; margin: 0; }
     .url-box { display: flex; gap: 8px; align-items: center; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin: 10px 0; font-family: ui-monospace, monospace; font-size: 0.86rem; word-break: break-all; }
     .url-box a { color: var(--accent); flex: 1; text-decoration: none; }
@@ -403,11 +396,12 @@ const ADMIN_HTML = `<!doctype html>
     <label for="mode">モード</label>
     <select id="mode"></select>
     <label for="customPrompt">追加プロンプト・テーマ（任意）</label>
-    <textarea id="customPrompt" rows="2" placeholder="例: 画面共有のアーキテクチャ図を見ながら議論してください"></textarea>
-    <label class="checkbox">
+    <textarea id="customPrompt" rows="2"></textarea>
+    <label id="screenVisionLabel" class="checkbox">
       <input id="screenVision" type="checkbox" checked />
       画面共有の読み取りを有効にする（Gemini Live）
     </label>
+    <p id="liveNotice" hidden>AI の参加中はミュートしても時間課金が続きます。<br>要約などを別モデルに依頼すると追加料金がかかります。</p>
     <button id="createBtn">会議室を作成して AI を参加させる</button>
     <div id="error" class="error"></div>
   </div>
@@ -438,7 +432,14 @@ const ADMIN_HTML = `<!doctype html>
     function populateVoices() {
       const p = $('provider').value;
       const voices = cfg.voices[p] || [];
-      $('voice').innerHTML = voices.map((v) => \`<option value="\${v}">\${v}</option>\`).join('');
+      $('screenVision').disabled = !cfg.screenVisionProviders.includes(p);
+      $('screenVisionLabel').hidden = $('screenVision').disabled;
+      $('liveNotice').hidden = p !== 'openai-live';
+      $('customPrompt').placeholder = $('screenVision').disabled
+        ? '例: 議論の最後に決定事項をまとめてください'
+        : '例: 画面共有のアーキテクチャ図を見ながら議論してください';
+      const names = { harema: 'harema（日本語・女性）', shida: 'shida（日本語・男性）' };
+      $('voice').innerHTML = voices.map((v) => \`<option value="\${v}">\${names[v] || v}</option>\`).join('');
       if (cfg.defaultVoices[p]) $('voice').value = cfg.defaultVoices[p];
     }
 
@@ -448,8 +449,14 @@ const ADMIN_HTML = `<!doctype html>
       $('lkBadge').className = 'badge ' + (cfg.livekitConfigured ? 'ok' : 'warn');
       $('r2Badge').textContent = cfg.recordingConfigured ? 'R2 録画 OK' : 'R2 録画 未設定';
       $('r2Badge').className = 'badge ' + (cfg.recordingConfigured ? 'ok' : 'warn');
+      const labels = {
+        gemini: cfg.geminiLabel,
+        'gemini-duplex': 'Gemini Live Duplex 1（英語推奨・時間課金・テキスト不可）',
+        openai: 'OpenAI Realtime',
+        'openai-live': 'GPT-Live-1.2（日本語・音声のみ・時間課金）',
+      };
       $('provider').innerHTML = cfg.availableProviders
-        .map((p) => \`<option value="\${p}">\${p === 'gemini' ? cfg.geminiLabel : p === 'gemini-duplex' ? 'Gemini Live Duplex 1（英語推奨・時間課金・テキスト不可）' : 'OpenAI Realtime'}</option>\`)
+        .map((p) => '<option value="' + p + '">' + labels[p] + '</option>')
         .join('');
       $('provider').value = cfg.defaultProvider;
       $('mode').innerHTML = cfg.modes
@@ -547,7 +554,7 @@ const ADMIN_HTML = `<!doctype html>
                  <button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'ogg'})">録音開始 (OGG)</button>\`}
             <button class="danger" onclick="doAction('/api/rooms/\${r.id}', 'DELETE')">会議室を終了</button>
           </div>
-          \${r.agentConnected && r.provider !== 'gemini-duplex' ? \`
+          \${r.agentConnected && r.supportsTextInput ? \`
           <div class="actions" style="margin-top:10px;">
             <input id="say-\${r.id}" type="text" placeholder="AI にテキストで指示（例: 今の議論を要約して）" style="flex:1; margin:0;" />
             <button onclick="sendSay('\${r.id}')">送信</button>
@@ -588,7 +595,7 @@ const ADMIN_HTML = `<!doctype html>
           voice: $('voice').value,
           mode: $('mode').value,
           customPrompt: $('customPrompt').value,
-          enableScreenVision: $('screenVision').checked,
+          enableScreenVision: !$('screenVision').disabled && $('screenVision').checked,
         });
         $('title').value = '';
         await refreshRooms(true);

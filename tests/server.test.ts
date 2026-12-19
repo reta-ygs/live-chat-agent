@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { RoomManager } from '../src/roomManager.js';
@@ -36,6 +37,77 @@ describe('Admin & Public Hono servers', () => {
     expect(body.availableProviders).toEqual(['gemini', 'gemini-duplex']);
     expect(body.publicBaseUrl).toBe('https://ai-meet.reta.dev');
     expect(body.livekitConfigured).toBe(true);
+  });
+
+  it('offers GPT-Live with OpenAI credentials and enforces audio-only room capabilities', async () => {
+    const both = { ...config, openaiApiKey: 'test-openai-key' };
+    const manager = new RoomManager(both);
+    const app = createAdminApp(both, manager);
+    const options = await (await app.request('/api/config')).json();
+    expect(options).toMatchObject({
+      defaultProvider: 'gemini',
+      availableProviders: ['gemini', 'gemini-duplex', 'openai', 'openai-live'],
+      voices: { 'openai-live': ['harema', 'shida'] },
+      defaultVoices: { 'openai-live': 'harema', openai: 'marin' },
+      screenVisionProviders: ['gemini', 'gemini-duplex'],
+    });
+    const response = await app.request('/api/rooms', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: 'openai-live', voice: 'shida', autoJoinAgent: false, enableScreenVision: true,
+      }),
+    });
+    expect(response.status).toBe(201);
+    const room = await response.json();
+    expect(room).toMatchObject({
+      provider: 'openai-live', model: 'gpt-live-1.2', voice: 'shida',
+      supportsScreenVision: false, screenVisionEnabled: false, supportsTextInput: false,
+    });
+    expect(() => manager.setScreenVision(room.id, true)).toThrow('video');
+    expect(manager.listRooms()[0].screenVisionEnabled).toBe(false);
+    await expect(rooms.createRoom({ provider: 'openai-live', autoJoinAgent: false })).rejects.toThrow('API key');
+  });
+
+  it('switches Japanese voices and restores screen controls when returning to Gemini', async () => {
+    const both = { ...config, openaiApiKey: 'test-openai-key' };
+    const app = createAdminApp(both, new RoomManager(both));
+    const page = await (await app.request('/')).text();
+    const script = page.split('<script>')[1].split('</script>')[0];
+    const makeElement = () => ({
+      value: '', checked: true, hidden: false, disabled: false, innerHTML: '',
+      addEventListener: vi.fn(),
+    });
+    const elements: Record<string, ReturnType<typeof makeElement>> = {};
+    let payload: unknown;
+    await runInNewContext(script.slice(0, script.lastIndexOf('setInterval(')), {
+      document: { getElementById: (id: string) => elements[id] ??= makeElement() },
+      window: {},
+      fetch: (path: string, options: RequestInit) => {
+        if (path === '/api/rooms' && options.method === 'POST') {
+          payload = JSON.parse(String(options.body));
+          return Response.json({ ok: true });
+        }
+        return app.request(path, options);
+      },
+    });
+    const { provider, voice, screenVisionLabel, liveNotice, createBtn } = elements;
+    const change = provider.addEventListener.mock.calls[0][1];
+    expect(provider.value).toBe('gemini');
+    provider.value = 'openai-live';
+    change();
+    expect(screenVisionLabel.hidden).toBe(true);
+    expect(liveNotice.hidden).toBe(false);
+    expect(voice.value).toBe('harema');
+    expect(voice.innerHTML).toContain('shida');
+    voice.value = 'shida';
+    await createBtn.addEventListener.mock.calls[0][1]();
+    expect(payload).toMatchObject({ provider: 'openai-live', voice: 'shida', enableScreenVision: false });
+    provider.value = 'gemini';
+    change();
+    expect(screenVisionLabel.hidden).toBe(false);
+    expect(liveNotice.hidden).toBe(true);
+    expect(voice.value).toBe('Aoede');
   });
 
   it('creates a room without auto-joining agent and issues anonymous token on public app', async () => {

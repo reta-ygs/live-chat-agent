@@ -15,6 +15,7 @@ import {
   type RemoteTrackPublication,
 } from '@livekit/rtc-node';
 import jpeg from 'jpeg-js';
+import { PcmMixer } from './pcmMixer.js';
 import type { RealtimeProvider } from '../providers/types.js';
 
 const OUTPUT_SAMPLE_RATE = 24000;
@@ -37,6 +38,7 @@ export class LiveKitAgentSession {
   private readonly room = new Room();
   private audioSource: AudioSource | null = null;
   private localTrack: LocalAudioTrack | null = null;
+  private readonly inputMixer?: PcmMixer;
   private readonly pcmQueue: Buffer[] = [];
 
   private pendingChunk: Buffer = Buffer.alloc(0);
@@ -50,6 +52,9 @@ export class LiveKitAgentSession {
 
   constructor(options: LiveKitAgentSessionOptions) {
     this.options = options;
+    if (options.provider.provider === 'openai-live') {
+      this.inputMixer = new PcmMixer(options.provider.inputSampleRate * FRAME_MS / 1000);
+    }
     this.screenVisionEnabled = options.enableScreenVision && options.provider.supportsVideoFrames;
   }
 
@@ -78,7 +83,7 @@ export class LiveKitAgentSession {
           console.log(
             `[LiveKit] Subscribed video (${isScreen ? 'screenshare' : 'camera'}) from ${participant.identity}`,
           );
-          if (isScreen) {
+          if (isScreen && this.options.provider.supportsVideoFrames) {
             void this.pumpVideoTrack(track);
           }
         }
@@ -198,6 +203,8 @@ export class LiveKitAgentSession {
     this.playbackTimer = setInterval(() => {
       if (this.closed) return;
 
+      if (this.inputMixer) this.options.provider.sendAudioPcm(this.inputMixer.mix());
+
       while (this.pendingChunk.length < BYTES_PER_FRAME && this.pcmQueue.length > 0) {
         const next = this.pcmQueue.shift()!;
         this.pendingChunk =
@@ -228,6 +235,7 @@ export class LiveKitAgentSession {
     const stream = new AudioStream(track, {
       sampleRate: this.options.provider.inputSampleRate,
       numChannels: 1,
+      frameSizeMs: this.inputMixer ? FRAME_MS : undefined,
     });
     const reader = stream.getReader();
     try {
@@ -235,6 +243,10 @@ export class LiveKitAgentSession {
         const { value: frame, done } = await reader.read();
         if (done) break;
         if (!frame || frame.data.length === 0) continue;
+        if (this.inputMixer) {
+          this.inputMixer.push(track, frame.data);
+          continue;
+        }
         const pcm = Buffer.from(
           frame.data.buffer,
           frame.data.byteOffset,
@@ -247,6 +259,7 @@ export class LiveKitAgentSession {
         console.error('[LiveKit] AudioStream error:', err);
       }
     } finally {
+      this.inputMixer?.remove(track);
       reader.releaseLock();
     }
   }
