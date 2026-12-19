@@ -402,6 +402,7 @@ const ADMIN_HTML = `<!doctype html>
     <div id="error" class="error"></div>
   </div>
 
+  <div id="roomRefreshError" class="error" role="status"></div>
   <div id="pendingRecordings"></div>
   <div id="roomsContainer"></div>
 
@@ -432,8 +433,7 @@ const ADMIN_HTML = `<!doctype html>
     }
 
     async function loadConfig() {
-      const res = await fetch('/api/config');
-      cfg = await res.json();
+      cfg = await api('/api/config', 'GET');
       $('lkBadge').textContent = cfg.livekitConfigured ? 'LiveKit OK' : 'LiveKit 未設定';
       $('lkBadge').className = 'badge ' + (cfg.livekitConfigured ? 'ok' : 'warn');
       $('r2Badge').textContent = cfg.recordingConfigured ? 'R2 録画 OK' : 'R2 録画 未設定';
@@ -629,8 +629,22 @@ const ADMIN_HTML = `<!doctype html>
     });
     $('refreshRecBtn').addEventListener('click', refreshRecordings);
 
-    loadConfig().then(() => Promise.all([refreshRooms(), refreshRecordings()]));
-    setInterval(refreshRooms, 5000);
+    async function refreshDashboard() {
+      try {
+        if (!cfg) {
+          await loadConfig();
+          await Promise.all([refreshRooms(), refreshRecordings()]);
+        } else {
+          await refreshRooms();
+        }
+        $('roomRefreshError').textContent = '';
+      } catch (e) {
+        $('roomRefreshError').textContent = '会議室一覧を更新できませんでした（' + (e?.message || String(e)) + '）';
+      }
+    }
+
+    refreshDashboard();
+    setInterval(refreshDashboard, 5000);
   </script>
 </body>
 </html>`;

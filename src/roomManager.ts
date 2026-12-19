@@ -458,8 +458,20 @@ export class RoomManager {
     }
   }
 
+  private unresolvedSummary(id: string): RecordingSummary | undefined {
+    const attempt = this.unresolved.get(id);
+    if (!attempt) return;
+    if (!attempt.closed) return attempt.summary();
+    this.forgetClosed(id, attempt);
+  }
+
   unresolvedRecordings(): RecordingSummary[] {
-    return [...this.unresolved.values()].map(attempt => attempt.summary());
+    const summaries: RecordingSummary[] = [];
+    for (const id of this.unresolved.keys()) {
+      const summary = this.unresolvedSummary(id);
+      if (summary) summaries.push(summary);
+    }
+    return summaries;
   }
 
   async recordingAction(
@@ -489,7 +501,7 @@ export class RoomManager {
     }
     if (!valid()) throw new Error('Recording operation changed.');
     if (attempt.closed) {
-      this.unresolved.delete(id);
+      this.forgetClosed(id, attempt);
       if (room) {
         room.recording = undefined;
         room.activeRecording = null;
@@ -564,7 +576,7 @@ export class RoomManager {
 
   async deleteRoom(id: string): Promise<RecordingSummary | undefined> {
     const room = this.rooms.get(id);
-    if (!room) return this.unresolved.get(id)?.summary();
+    if (!room) return this.unresolvedSummary(id);
     room.deleting = true;
     room.joinCancelled = true;
     if (this.rooms.get(id) === room) {
@@ -604,7 +616,7 @@ export class RoomManager {
     });
     this.inFlightDeletions.add(tracked);
     await tracked;
-    return this.unresolved.get(id)?.summary();
+    return this.unresolvedSummary(id);
   }
 
   private get stopping(): boolean {
@@ -662,7 +674,6 @@ export class RoomManager {
     } finally {
       this.stoppingCount -= 1;
     }
-    for (const [id, attempt] of recordings) this.forgetClosed(id, attempt);
     return this.unresolvedRecordings();
   }
 

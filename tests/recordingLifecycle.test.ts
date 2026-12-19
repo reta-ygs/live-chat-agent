@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
-import { runInNewContext } from 'node:vm';
+import crypto, { randomUUID } from 'node:crypto';
+import { createContext, runInContext, runInNewContext } from 'node:vm';
 import { createAdminApp, createPublicApp } from '../src/server.js';
 import { loadConfig } from '../src/config.js';
 import { KubernetesLeaseLeaderElection } from '../src/leaderElection.js';
@@ -1248,5 +1248,157 @@ describe('recording lifecycle', () => {
     });
     expect(requests).toEqual(['/action', '/api/rooms?recordings=1']);
     expect(elements.error.textContent).toContain(expected);
+  });
+
+  async function delayedDeletion(outcome: 'exact' | 'wrong-id' | 'wrong-path' | 'no-end') {
+    const data = await setup();
+    const { rooms, config, id, rpc, stops } = data;
+    const leader = { enabled: true, identity: 'owner', term: 1, isLeader: () => true };
+    const admin = createAdminApp(config, rooms, leader);
+    const { recordingAttempt } = await rooms.startRecording(id);
+    const remove = () => admin.request('/api/rooms/' + id, { method: 'DELETE' });
+    const list = async () => (await (await admin.request('/api/rooms?recordings=1')).json()).unresolved;
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const listNow = rpc.list;
+    rpc.list = async (items) => {
+      await wait(6000);
+      return listNow(items);
+    };
+    rpc.stop = async (row) => {
+      await wait(7000);
+      const result = terminal(row);
+      if (outcome === 'wrong-id') result.egressId = 'foreign';
+      if (outcome === 'wrong-path') {
+        result.roomComposite = { ...row.roomComposite, fileOutputs: [{ filepath: 'foreign' }] };
+      }
+      if (outcome === 'no-end') delete result.endedAt;
+      return Response.json(result);
+    };
+    const deletion = Promise.resolve(remove()).then((response) => ({ response, elapsed: performance.now() }));
+    await vi.advanceTimersByTimeAsync(5999);
+    expect(stops).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stops).toEqual(['job-0']);
+    await vi.advanceTimersByTimeAsync(6000);
+    const { response, elapsed } = await deletion;
+    expect(elapsed).toBe(12000);
+    expect(response.status).toBe(202);
+    const original = { attemptId: recordingAttempt!.attemptId, timedOut: true };
+    expect(await response.json()).toMatchObject({ ok: false, unresolved: original });
+    rpc.list = listNow;
+    return { ...data, admin, leader, original, remove, list };
+  }
+
+  it.each(['delete', 'list'])('reflects a late terminal reply on the first %s without a check', async (first) => {
+    const { remove, list, stops, queries } = await delayedDeletion('exact');
+    await vi.advanceTimersByTimeAsync(999);
+    expect((await remove()).status).toBe(202);
+    await vi.advanceTimersByTimeAsync(1001);
+    if (first === 'list') expect(await list()).toEqual([]);
+    const repeated = await remove();
+    expect(repeated.status).toBe(200);
+    expect(await repeated.json()).toEqual({ ok: true });
+    expect(await list()).toEqual([]);
+    expect(queries).toHaveLength(1);
+    expect(stops).toEqual(['job-0']);
+  });
+
+  it.each(['wrong-id', 'wrong-path', 'no-end'] as const)(
+    'keeps deletion pending after a late %s reply',
+    async (outcome) => {
+      const { remove, list, original, stops, queries } = await delayedDeletion(outcome);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(await list()).toMatchObject([original]);
+      const repeated = await remove();
+      expect(repeated.status).toBe(202);
+      expect(await repeated.json()).toMatchObject({ ok: false, unresolved: original });
+      expect(queries).toHaveLength(1);
+      expect(stops).toEqual(['job-0']);
+    },
+  );
+
+  it('keeps a new recording in a room with the same title across a late completion', async () => {
+    const { rooms, create, leader, remove, list, stops } = await delayedDeletion('exact');
+    leader.term += 2;
+    const next = await create();
+    const { recordingAttempt } = await rooms.startRecording(next.id);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await list()).toEqual([]);
+    expect((await remove()).status).toBe(200);
+    expect(rooms.getRoom(next.id)?.recordingAttempt).toEqual(recordingAttempt);
+    expect(stops).toEqual(['job-0']);
+  });
+
+  it('keeps a pending replacement when a room ID is reused before a late completion', async () => {
+    const { id, rooms, create, rows, leader, remove, list, stops } = await delayedDeletion('exact');
+    leader.term += 2;
+    vi.spyOn(crypto, 'randomBytes').mockImplementationOnce(() => Buffer.from(id, 'base64url'));
+    expect((await create()).id).toBe(id);
+    const { recordingAttempt } = await rooms.startRecording(id, 'ogg');
+    rows[1].status = 'EGRESS_STARTING';
+    expect((await remove()).status).toBe(202);
+    await vi.advanceTimersByTimeAsync(2000);
+    const replacement = { attemptId: recordingAttempt!.attemptId, stopState: 'unsent' };
+    expect(await list()).toMatchObject([replacement]);
+    expect(await (await remove()).json()).toMatchObject({ ok: false, unresolved: replacement });
+    expect(stops).toEqual(['job-0']);
+  });
+
+  it('does not forget an older pending operation when another generation closes', async () => {
+    const { id, rooms, create, rows, leader, original, list, stops } = await delayedDeletion('wrong-id');
+    leader.term += 2;
+    vi.spyOn(crypto, 'randomBytes').mockImplementationOnce(() => Buffer.from(id, 'base64url'));
+    expect((await create()).id).toBe(id);
+    const { recordingAttempt } = await rooms.startRecording(id, 'ogg');
+    rows[1] = terminal(rows[1]);
+    await rooms.recordingAction(recordingAttempt!.attemptId, 'check', () => true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await list()).toMatchObject([original]);
+    expect(stops).toEqual(['job-0']);
+  });
+
+  it.each(['initial', 'periodic', 'config'])('recovers from a failed %s refresh without hiding action errors', async (mode) => {
+    const { config, rooms } = await setup();
+    const admin = createAdminApp(config, rooms);
+    const page = await (await admin.request('/')).text();
+    const script = page.split('<script>')[1].split('</script>')[0];
+    expect(page).toContain('id="roomRefreshError"');
+    const interval = script.lastIndexOf('setInterval(');
+    const elements: Record<string, { textContent: string; innerHTML: string; addEventListener: () => void }> = {};
+    const element = (id: string) => elements[id] ??= {
+      textContent: '', innerHTML: '', addEventListener: vi.fn(),
+    };
+    let fail = mode !== 'periodic';
+    let tick!: () => Promise<void>;
+    const context = createContext({
+      document: { getElementById: element },
+      window: {},
+      setInterval: (refresh: () => Promise<void>, delay: number) => {
+        expect(delay).toBe(5000);
+        tick = refresh;
+      },
+      fetch: async (path: string) => {
+        if (fail && mode === 'config' && path === '/api/config') throw new Error('offline');
+        if (fail && path.startsWith('/api/rooms')) return Response.json({ error: 'standby' }, { status: 503 });
+        if (path === '/api/recordings') return Response.json({ recordings: [] });
+        return admin.request(path);
+      },
+    });
+    await runInContext(script.slice(0, interval), context);
+    runInContext(script.slice(interval), context);
+    if (mode === 'periodic') {
+      expect(element('roomsContainer').innerHTML).toContain('meeting');
+      element('error').textContent = 'action failed';
+      fail = true;
+      await tick();
+      expect(element('roomsContainer').innerHTML).toContain('meeting');
+    }
+    expect(element('roomRefreshError').textContent).toContain(mode === 'config' ? 'offline' : 'standby');
+    fail = false;
+    await tick();
+    expect(element('roomsContainer').innerHTML).toContain('meeting');
+    expect(element('roomRefreshError').textContent).toBe('');
+    if (mode === 'periodic') expect(element('error').textContent).toBe('action failed');
   });
 });
