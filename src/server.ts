@@ -195,7 +195,10 @@ export function createAdminApp(
     try {
       const term = leaderStatus.term;
       const body: { format?: string } = await c.req.json<{ format?: string }>().catch(() => ({}));
-      if (!leaderStatus.isLeader() || term !== leaderStatus.term) return c.body(null, 503);
+      if (!leaderStatus.isLeader() || term !== leaderStatus.term) {
+        c.header('Retry-After', '2');
+        return c.json({ error: 'Leadership changed. Recording was not started.' }, 503);
+      }
       return c.json(await rooms.startRecording(c.req.param('id'), body.format));
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -476,7 +479,7 @@ const ADMIN_HTML = `<!doctype html>
     }
 
     async function refreshRooms() {
-      const { rooms, unresolved, term } = await (await fetch('/api/rooms?recordings=1')).json();
+      const { rooms, unresolved, term } = await api('/api/rooms?recordings=1', 'GET');
       $('pendingRecordings').innerHTML = unresolved.length
         ? '<div class="card"><h2>削除後の録画・録音（未確認）</h2>' + unresolved.map(a => recordingControls(a, term)).join('') + '</div>'
         : '';
@@ -526,8 +529,11 @@ const ADMIN_HTML = `<!doctype html>
         await api(path, method, body);
       } catch (e) {
         $('error').textContent = e.message;
-      } finally {
+      }
+      try {
         await refreshRooms();
+      } catch (e) {
+        if (!$('error').textContent) $('error').textContent = e.message;
       }
     };
 

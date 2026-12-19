@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { createAdminApp, createPublicApp } from '../src/server.js';
 import { loadConfig } from '../src/config.js';
 import { KubernetesLeaseLeaderElection } from '../src/leaderElection.js';
+import { LiveKitAgentSession } from '../src/livekit/agentSession.js';
 import { RoomManager } from '../src/roomManager.js';
 
 type Row = {
@@ -19,7 +20,7 @@ function terminal(row: Row, status = 'EGRESS_COMPLETE'): Row {
   return { ...row, status, endedAt: '1000000000' };
 }
 
-async function setup(regional = false) {
+async function setup(regional = false, disconnectStop = false) {
   const hosts: string[] = [];
   const firstHost = 'test-' + randomUUID() + '.livekit.cloud';
   const backup = 'backup.invalid';
@@ -40,6 +41,7 @@ async function setup(regional = false) {
       return Response.json({ regions: [{ url: 'https://' + backup }] });
     }
     if (regional && method !== 'StartRoomCompositeEgress' && url.hostname === firstHost) {
+      if (disconnectStop && method === 'StopEgress') throw new Error('network');
       return Response.json({ code: 'internal' }, { status: 503 });
     }
     const body = JSON.parse(String(init.body));
@@ -474,16 +476,19 @@ describe('recording lifecycle', () => {
     expect(stops).toEqual(['job-0']);
   });
 
-  it('keeps failover for list and stop but never fails over start', async () => {
-    const { rooms, id, rpc, hosts, methods, backup, firstHost } = await setup(true);
+  it.each(['503', 'disconnect'])('keeps failover only for lookups after a regional %s', async (mode) => {
+    const { rooms, id, rpc, hosts, methods, backup, firstHost } = await setup(true, mode === 'disconnect');
     rpc.start = async () => Response.json({ code: 'internal' }, { status: 503 });
     await expect(rooms.startRecording(id)).rejects.toThrow();
     expect(methods).toEqual(['StartRoomCompositeEgress']);
-    await rooms.stopRecording(id);
-    for (const method of ['ListEgress', 'StopEgress']) {
-      expect(hosts.filter((_, i) => methods[i] === method)).toEqual([firstHost, backup]);
-    }
-    expect(methods.filter((m) => m === 'StartRoomCompositeEgress')).toHaveLength(1);
+    await expect(rooms.stopRecording(id)).rejects.toThrow(/unconfirmed/);
+    const targets = (method: string) => hosts.filter((_, i) => methods[i] === method);
+    expect(targets('ListEgress')).toEqual([firstHost, backup]);
+    expect(targets('StopEgress')).toEqual([firstHost]);
+    expect(rooms.getRoom(id)?.recordingAttempt?.stopState).toBe('unknown');
+    await rooms.stopAll();
+    expect(targets('StartRoomCompositeEgress')).toEqual([firstHost]);
+    expect(targets('StopEgress')).toEqual([firstHost]);
   });
 
   async function pending(history = false, regional = false) {
@@ -665,7 +670,7 @@ describe('recording lifecycle', () => {
   it.each(['disconnect', 'bad-code', 'wrong-status', 'regional'])(
     'offers no retry for ambiguous stop responses (%s)',
     async (mode) => {
-      const { request, rows, active, rpc, hosts, methods, admin, rooms, id, firstHost, backup } =
+      const { request, rows, active, rpc, hosts, methods, admin, rooms, id, firstHost } =
         await pending(false, mode === 'regional');
       rows.push(active);
       rpc.stop = async () => {
@@ -677,6 +682,8 @@ describe('recording lifecycle', () => {
       const pendingStop = rooms.getRoom(id)!.recordingAttempt!;
       expect(pendingStop.stopState).toBe('unknown');
       expect(pendingStop.retryId).toBeUndefined();
+      expect((await request('check')).status).toBe(200);
+      expect(rooms.getRoom(id)?.recordingAttempt?.state).toBe('unconfirmed');
       const html = await renderRooms(admin);
       expect(html).toContain('停止送信済み');
       expect(html).not.toContain('/stop');
@@ -684,7 +691,7 @@ describe('recording lifecycle', () => {
       expect((await request('stop')).status).toBe(409);
       await rooms.stopAll();
       expect(hosts.filter((_, i) => methods[i] === 'StopEgress')).toEqual(
-        mode === 'regional' ? [firstHost, backup] : ['example.invalid'],
+        mode === 'regional' ? [firstHost] : ['example.invalid'],
       );
     },
   );
@@ -750,11 +757,11 @@ describe('recording lifecycle', () => {
     const script = page.split('<script>')[1].split('</script>')[0];
     const data = await (await admin.request('/api/rooms?recordings=1')).json();
     const elements: Record<string, { innerHTML: string }> = {};
-    const start = script.indexOf('function recordingControls');
+    const start = script.indexOf('async function api(');
     const end = script.indexOf('window.doAction =');
     await runInNewContext(script.slice(start, end) + '; refreshRooms()', {
       $: (id: string) => (elements[id] ??= { innerHTML: '' }),
-      fetch: async () => ({ json: async () => data }),
+      fetch: async () => Response.json(data),
       cfg: { recordingConfigured: true },
     });
     return elements.roomsContainer.innerHTML;
@@ -1032,7 +1039,7 @@ describe('recording lifecycle', () => {
       await wait(6000);
       return Response.json({ items });
     };
-    const result = rooms.shutdown(() => election.stop()).then((unresolved) => ({
+    const result = rooms.shutdown((signal) => election.stop(signal)).then((unresolved) => ({
       unresolved,
       elapsed: performance.now(),
     }));
@@ -1100,5 +1107,146 @@ describe('recording lifecycle', () => {
     const refreshed = await renderRooms(admin);
     expect(refreshed.includes('REC (MP4)')).toBe(confirmed);
     expect(refreshed).not.toContain('開始中（MP4）');
+  });
+
+  it('shows a confirmed active job after an unsent stop without replaying it', async () => {
+    const { rooms, config, rpc, id, rows, stops } = await setup();
+    const admin = createAdminApp(config, rooms);
+    rpc.start = async (row) => {
+      row.status = 'EGRESS_STARTING';
+      return Response.json(row);
+    };
+    const { recordingAttempt } = await rooms.startRecording(id);
+    const action = (name: string) => admin.request('/api/recording-attempts/' + recordingAttempt!.attemptId + '/' + name, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ term: 0 }),
+    });
+    expect((await action('stop')).status).toBe(409);
+    expect(rooms.getRoom(id)?.recordingAttempt?.stopState).toBe('unsent');
+    rows[0].status = 'EGRESS_ACTIVE';
+    const checked = await action('check');
+    expect(await checked.json()).toMatchObject({ attempt: { state: 'active', stopState: 'unsent' } });
+    expect(await renderRooms(admin)).toContain('REC (MP4)');
+    expect(stops).toEqual([]);
+    expect((await action('stop')).status).toBe(200);
+    expect(stops).toEqual(['job-0']);
+  });
+
+  it.each(['exact', 'mismatch'])('retires only a confirmed late stop before shutdown (%s)', async (mode) => {
+    const { rooms, id, rpc, queries, stops } = await setup();
+    await rooms.startRecording(id);
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    vi.spyOn(LiveKitAgentSession.prototype, 'start').mockResolvedValue(undefined);
+    vi.spyOn(LiveKitAgentSession.prototype, 'stop').mockImplementation(async () => { await wait(14000); });
+    await rooms.joinAgent(id);
+    rpc.stop = async (row) => {
+      await wait(13000);
+      const result = terminal(row);
+      if (mode === 'mismatch') result.egressId = 'foreign';
+      return Response.json(result);
+    };
+    const result = rooms.shutdown(async () => { await rooms.stopAll(); });
+    await vi.advanceTimersByTimeAsync(14000);
+    const unresolved = await result;
+    if (mode === 'exact') expect(unresolved).toEqual([]);
+    else expect(unresolved).toMatchObject([{ stopState: 'unknown', timedOut: true }]);
+    expect(rooms.unresolvedRecordings()).toEqual(unresolved);
+    expect(stops).toEqual(['job-0']);
+    expect(queries).toHaveLength(1);
+  });
+
+  it('limits the combined renewal and lease release wait to the shutdown deadline', async () => {
+    const { rooms, id, stops, queries } = await setup();
+    const { recordingAttempt } = await rooms.startRecording(id);
+    vi.spyOn(fs, 'readFile').mockResolvedValue('fixture');
+    const entered = Promise.withResolvers<void>();
+    let slow = false;
+    const calls: string[] = [];
+    const election = new KubernetesLeaseLeaderElection({
+      enabled: true,
+      identity: 'owner',
+      namespace: 'test',
+      leaseName: 'lease',
+      leaseDurationSeconds: 20,
+      renewIntervalMs: 60000,
+      apiUrl: 'https://example.invalid',
+      logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      fetchImpl: async (_, init) => {
+        if (slow) {
+          calls.push(init!.method!);
+          entered.resolve();
+          await new Promise((resolve) => setTimeout(resolve, 4000));
+        }
+        return Response.json({ spec: { holderIdentity: 'owner' } });
+      },
+      onLoseLeadership: async () => { await rooms.stopAll(); },
+    });
+    await election.start();
+    expect(election.isLeader()).toBe(true);
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    slow = true;
+    const renewal = election.runTick();
+    await entered.promise;
+    const result = rooms.shutdown((signal) => election.stop(signal)).then((unresolved) => ({
+      unresolved,
+      elapsed: performance.now(),
+    }));
+    await vi.advanceTimersByTimeAsync(16000);
+    await renewal;
+    const { unresolved, elapsed } = await result;
+    expect(elapsed).toBe(12000);
+    expect(unresolved).toMatchObject([{ attemptId: recordingAttempt!.attemptId, timedOut: true }]);
+    expect(calls).toEqual(['GET', 'PUT', 'GET']);
+    expect(election.isLeader()).toBe(false);
+    expect(queries).toEqual([]);
+    expect(stops).toEqual([]);
+  });
+
+  it('returns a JSON standby error when leadership changes during a start', async () => {
+    const { rooms, config, id, methods } = await setup();
+    const leader = { enabled: true, identity: 'test', term: 1, isLeader: () => true };
+    const admin = createAdminApp(config, rooms, leader);
+    const start = admin.request('/api/rooms/' + id + '/recording/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format: 'mp4' }),
+    });
+    leader.term += 2;
+    const response = await start;
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: expect.any(String) });
+    expect(methods).toEqual([]);
+    expect(rooms.getRoom(id)?.recordingAttempt).toBeUndefined();
+  });
+
+  it.each([
+    ['success', 'standby', 'standby'],
+    ['success', 'offline', 'offline'],
+    ['failed', 'standby', 'action failed'],
+    ['failed', 'success', 'action failed'],
+  ])('handles %s action followed by %s refresh', async (action, refresh, expected) => {
+    const { config, rooms } = await setup();
+    const page = await (await createAdminApp(config, rooms).request('/')).text();
+    const script = page.split('<script>')[1].split('</script>')[0];
+    const source = script.slice(script.indexOf('async function api('), script.indexOf('window.sendSay ='));
+    const elements: Record<string, { innerHTML: string; textContent: string }> = {};
+    const requests: string[] = [];
+    await runInNewContext(source + "; window.doAction('/action')", {
+      window: {},
+      $: (id: string) => (elements[id] ??= { innerHTML: '', textContent: '' }),
+      fetch: async (path: string) => {
+        requests.push(path);
+        if (path === '/action') return action === 'success'
+          ? Response.json({ ok: true })
+          : Response.json({ error: 'action failed' }, { status: 409 });
+        if (refresh === 'offline') throw new Error('offline');
+        if (refresh === 'standby') return Response.json({ error: 'standby' }, { status: 503 });
+        return Response.json({ rooms: [], unresolved: [], term: 1 });
+      },
+    });
+    expect(requests).toEqual(['/action', '/api/rooms?recordings=1']);
+    expect(elements.error.textContent).toContain(expected);
   });
 });

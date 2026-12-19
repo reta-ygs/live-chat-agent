@@ -16,6 +16,7 @@ export class RecordingAttempt {
   closed = false;
   cancelled = false;
   private uncertain = false;
+  private observedActive = false;
   private id?: string;
   private checking?: Promise<void>;
   private retryId?: string;
@@ -29,6 +30,7 @@ export class RecordingAttempt {
 
   constructor(
     private readonly client: EgressClient,
+    private readonly commandClient: EgressClient,
     private readonly roomName: string,
     private readonly path: string,
     readonly attemptId: string,
@@ -70,7 +72,8 @@ export class RecordingAttempt {
 
   private observe(result: EgressInfo): RecordingInfo | undefined {
     this.uncertain = false;
-    if (result.status === EgressStatus.EGRESS_STARTING) return;
+    this.observedActive = result.status === EgressStatus.EGRESS_ACTIVE && result.endedAt === 0n;
+    if (!this.observedActive) return;
     if (this.info) return this.info;
     this.info = {
       ...this.details,
@@ -99,9 +102,9 @@ export class RecordingAttempt {
         ? 'ended'
         : !this.settled
           ? 'starting'
-          : this.uncertain || this.cancelled || this.timedOut
-            ? 'unconfirmed'
-            : this.info ? 'active' : 'starting',
+          : this.observedActive && this.stopState === 'unsent'
+            ? 'active'
+            : this.uncertain || this.cancelled || this.timedOut ? 'unconfirmed' : 'starting',
       mayClear: this.checkedHistory !== undefined && this.uncertain && !this.id && this.stopState === 'unsent' && !this.busy,
     };
   }
@@ -133,7 +136,7 @@ export class RecordingAttempt {
         this.stopState = 'accepted';
         this.cancelled = true;
       }
-      if (!this.live(current) || this.cancelled) return;
+      if (!this.live(current) || this.stopState !== 'unsent') return;
       return this.observe(current);
     } finally {
       this.busy = false;
@@ -219,6 +222,7 @@ export class RecordingAttempt {
       if (retryId) this.retryId = randomUUID();
     }
     this.cancelled = true;
+    this.observedActive = false;
     this.checkedHistory = undefined;
     if (automatic && this.checking) {
       return this.checking.catch((error) => {
@@ -253,7 +257,7 @@ export class RecordingAttempt {
     ) {
       this.stopState = 'unknown';
       this.retryId = undefined;
-      const result = await this.client.stopEgress(current.egressId).catch((error) => {
+      const result = await this.commandClient.stopEgress(current.egressId).catch((error) => {
         if (!this.regional && error instanceof ServerError && error.status === 403 && error.code === 'permission_denied') {
           this.stopState = 'rejected';
           this.retryId = randomUUID();

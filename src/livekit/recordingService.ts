@@ -46,7 +46,7 @@ export class RecordingService {
   private readonly config: AppConfig;
   private readonly client: EgressClient | null;
   private readonly regional: boolean = false;
-  private readonly starter: EgressClient | null;
+  private readonly commandClient: EgressClient | null;
   private readonly s3: S3Client | null;
 
   constructor(config: AppConfig) {
@@ -57,10 +57,10 @@ export class RecordingService {
       this.client = new EgressClient(httpUrl, config.livekitApiKey, config.livekitApiSecret, {
         failover: this.regional,
       });
-      this.starter = new EgressClient(httpUrl, config.livekitApiKey, config.livekitApiSecret, { failover: false });
+      this.commandClient = new EgressClient(httpUrl, config.livekitApiKey, config.livekitApiSecret, { failover: false });
     } else {
       this.client = null;
-      this.starter = null;
+      this.commandClient = null;
     }
 
     if (config.r2) {
@@ -98,7 +98,7 @@ export class RecordingService {
   }
 
   startRecording(roomName: string, format: RecordingFormat, history: Map<string, string>): RecordingAttempt {
-    if (!this.client || !this.starter || !this.config.r2) {
+    if (!this.client || !this.commandClient || !this.config.r2) {
       throw new Error(
         'Recording requires LIVEKIT_* and R2_ACCOUNT_ID/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY.',
       );
@@ -128,7 +128,7 @@ export class RecordingService {
       },
     });
 
-    const started = this.starter.startRoomCompositeEgress(
+    const started = this.commandClient.startRoomCompositeEgress(
       roomName,
       { file: output },
       format === 'ogg'
@@ -141,7 +141,7 @@ export class RecordingService {
     );
 
     const prefix = `r2://${r2.bucket}/`;
-    return new RecordingAttempt(this.client, roomName, filepath, attemptId, started, {
+    return new RecordingAttempt(this.client, this.commandClient, roomName, filepath, attemptId, started, {
       format,
       filepath: prefix + filepath,
     }, this.regional, history);

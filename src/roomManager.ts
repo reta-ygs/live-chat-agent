@@ -506,7 +506,15 @@ export class RoomManager {
     return this.toSummary(room);
   }
 
+  private forgetClosed(id: string, attempt: RecordingAttempt): void {
+    if (attempt.closed && this.unresolved.get(id) === attempt) this.unresolved.delete(id);
+  }
+
   private retireRecording(id: string, attempt: RecordingAttempt): Promise<void> {
+    if (attempt.closed) {
+      this.forgetClosed(id, attempt);
+      return Promise.resolve();
+    }
     const current = this.drains.get(attempt);
     if (current) return current;
     if (attempt.timedOut && attempt.inFlight) return Promise.resolve();
@@ -532,7 +540,7 @@ export class RoomManager {
           reject(new Error('Recording cleanup deadline exceeded.'));
         }, Math.min(RECORDING_DRAIN_MS, Math.ceil(until - now)));
       })]);
-      if (attempt.closed) this.unresolved.delete(id);
+      this.forgetClosed(id, attempt);
     } catch {
       if (expired || performance.now() >= until) attempt.timedOut = true;
       const {attemptId, roomName, format, stopState, timedOut} = attempt.summary();
@@ -603,9 +611,22 @@ export class RoomManager {
     return this.shutdownDeadline !== undefined || this.stoppingCount > 0;
   }
 
-  async shutdown(stopLeadership: () => Promise<void>): Promise<RecordingSummary[]> {
+  async shutdown(stopLeadership: (signal: AbortSignal) => Promise<void>): Promise<RecordingSummary[]> {
     this.shutdownDeadline ??= performance.now() + RECORDING_DRAIN_MS;
-    await stopLeadership();
+    const controller = new AbortController();
+    const remaining = Math.max(0, Math.ceil(this.shutdownDeadline - performance.now()));
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        resolve();
+        controller.abort();
+      }, remaining);
+    });
+    try {
+      await Promise.race([stopLeadership(controller.signal), deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
     return this.stopAll();
   }
 
@@ -641,6 +662,7 @@ export class RoomManager {
     } finally {
       this.stoppingCount -= 1;
     }
+    for (const [id, attempt] of recordings) this.forgetClosed(id, attempt);
     return this.unresolvedRecordings();
   }
 
