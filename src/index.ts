@@ -15,7 +15,7 @@ const leaderElection = new KubernetesLeaseLeaderElection({
   },
 });
 
-const adminApp = createAdminApp(config, rooms, leaderElection);
+const adminApp = createAdminApp(config, rooms, leaderElection, process.env.RECORDING_RECOVERY_TOKEN);
 const publicApp = createPublicApp(rooms, leaderElection);
 
 const adminServer = serve({
@@ -46,12 +46,11 @@ async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[live-chat-agent] Received ${signal}, shutting down...`);
-  await leaderElection.stop();
-  await rooms.stopAll();
+  const unresolved = await rooms.shutdown((signal) => leaderElection.stop(signal));
   adminServer.close();
   publicServer.close();
   await dispose().catch(() => {});
-  process.exit(0);
+  process.exit(unresolved.length ? 1 : 0);
 }
 
 process.on('SIGINT', () => void shutdown('SIGINT'));

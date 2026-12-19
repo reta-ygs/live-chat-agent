@@ -4,6 +4,7 @@ import os from 'node:os';
 export interface LeaderStatus {
   readonly enabled: boolean;
   readonly identity: string;
+  readonly term?: number;
   isLeader(): boolean;
 }
 
@@ -63,6 +64,7 @@ function buildDefaultApiUrl(env: NodeJS.ProcessEnv = process.env): string {
 export class KubernetesLeaseLeaderElection implements LeaderStatus {
   readonly enabled: boolean;
   readonly identity: string;
+  term = 0;
 
   private readonly leaseName: string;
   private readonly explicitNamespace?: string;
@@ -83,6 +85,7 @@ export class KubernetesLeaseLeaderElection implements LeaderStatus {
   private apiUrl = '';
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private shutdownSignal?: AbortSignal;
   private tickInFlight: Promise<void> | null = null;
 
   constructor(options: LeaderElectionOptions) {
@@ -107,7 +110,7 @@ export class KubernetesLeaseLeaderElection implements LeaderStatus {
   }
 
   isLeader(): boolean {
-    return this.leader;
+    return this.leader && !this.shutdownSignal?.aborted;
   }
 
   async start(): Promise<void> {
@@ -120,6 +123,7 @@ export class KubernetesLeaseLeaderElection implements LeaderStatus {
       throw new Error('Leader election namespace could not be determined.');
     }
 
+    this.shutdownSignal = undefined;
     this.running = true;
     await this.runTick();
 
@@ -131,10 +135,11 @@ export class KubernetesLeaseLeaderElection implements LeaderStatus {
     }
   }
 
-  async stop(): Promise<void> {
+  async stop(signal?: AbortSignal): Promise<void> {
     if (!this.enabled) {
       return;
     }
+    this.shutdownSignal = signal;
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
@@ -171,6 +176,7 @@ export class KubernetesLeaseLeaderElection implements LeaderStatus {
       return;
     }
     this.leader = next;
+    this.term++;
     if (next) {
       this.logger.log(`[leader-election] Acquired leadership (identity=${this.identity}, lease=${this.namespace}/${this.leaseName})`);
       await this.onGainLeadership?.();
@@ -196,8 +202,11 @@ export class KubernetesLeaseLeaderElection implements LeaderStatus {
   }
 
   private async request(method: string, path: string, body?: unknown): Promise<Response> {
+    this.shutdownSignal?.throwIfAborted();
     const token = (await fs.readFile(this.tokenPath, 'utf8')).trim();
+    this.shutdownSignal?.throwIfAborted();
     const timeoutMs = Math.min(Math.max(this.renewIntervalMs, 2000), 5000);
+    const timeout = AbortSignal.timeout(timeoutMs);
     return this.fetchImpl(`${this.apiUrl}${path}`, {
       method,
       headers: {
@@ -206,7 +215,7 @@ export class KubernetesLeaseLeaderElection implements LeaderStatus {
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: this.shutdownSignal ? AbortSignal.any([this.shutdownSignal, timeout]) : timeout,
     });
   }
 

@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { RecordingAttempt } from './recordingAttempt.js';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -43,15 +45,22 @@ export interface RecordingObjectStream {
 export class RecordingService {
   private readonly config: AppConfig;
   private readonly client: EgressClient | null;
+  private readonly regional: boolean = false;
+  private readonly commandClient: EgressClient | null;
   private readonly s3: S3Client | null;
 
   constructor(config: AppConfig) {
     this.config = config;
     if (config.livekitUrl && config.livekitApiKey && config.livekitApiSecret) {
       const httpUrl = config.livekitUrl.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:');
-      this.client = new EgressClient(httpUrl, config.livekitApiKey, config.livekitApiSecret);
+      this.regional = new URL(httpUrl).hostname.endsWith('.livekit.cloud');
+      this.client = new EgressClient(httpUrl, config.livekitApiKey, config.livekitApiSecret, {
+        failover: this.regional,
+      });
+      this.commandClient = new EgressClient(httpUrl, config.livekitApiKey, config.livekitApiSecret, { failover: false });
     } else {
       this.client = null;
+      this.commandClient = null;
     }
 
     if (config.r2) {
@@ -88,8 +97,8 @@ export class RecordingService {
     return key;
   }
 
-  async startRecording(roomName: string, format: RecordingFormat): Promise<RecordingInfo> {
-    if (!this.client || !this.config.r2) {
+  startRecording(roomName: string, format: RecordingFormat, history: Map<string, string>): RecordingAttempt {
+    if (!this.client || !this.commandClient || !this.config.r2) {
       throw new Error(
         'Recording requires LIVEKIT_* and R2_ACCOUNT_ID/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY.',
       );
@@ -98,7 +107,8 @@ export class RecordingService {
     const r2 = this.config.r2;
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const ext = format === 'ogg' ? 'ogg' : 'mp4';
-    const filepath = `${r2.prefix}/${roomName}/${timestamp}.${ext}`;
+    const attemptId = randomUUID();
+    const filepath = `${r2.prefix}/${roomName}/${timestamp}-${attemptId}.${ext}`;
 
     const s3 = new S3Upload({
       accessKey: r2.accessKeyId,
@@ -118,7 +128,7 @@ export class RecordingService {
       },
     });
 
-    const info = await this.client.startRoomCompositeEgress(
+    const started = this.commandClient.startRoomCompositeEgress(
       roomName,
       { file: output },
       format === 'ogg'
@@ -130,19 +140,11 @@ export class RecordingService {
           },
     );
 
-    return {
-      egressId: info.egressId,
-      roomName,
+    const prefix = `r2://${r2.bucket}/`;
+    return new RecordingAttempt(this.client, this.commandClient, roomName, filepath, attemptId, started, {
       format,
-      filepath: `r2://${r2.bucket}/${filepath}`,
-      startedAt: new Date().toISOString(),
-      status: 'recording',
-    };
-  }
-
-  async stopRecording(egressId: string): Promise<void> {
-    if (!this.client) return;
-    await this.client.stopEgress(egressId);
+      filepath: prefix + filepath,
+    }, this.regional, history);
   }
 
   async listStoredRecordings(): Promise<StoredRecording[]> {
