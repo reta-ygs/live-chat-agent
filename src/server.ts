@@ -774,8 +774,8 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     .tile video { display: block; width: 100%; height: 100%; object-fit: cover; }
     .tile-name { max-width: calc(100% - 16px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
     .media:not(:empty) + .tile-name { position: absolute; left: 8px; bottom: 8px; padding: 4px 8px; background: #000a; border-radius: 6px; font-size: 0.875rem; }
-    .tile.screen .media { bottom: 40px; }
-    .tile.screen video { object-fit: contain; }
+    .tile.full-frame .media { bottom: 40px; }
+    .tile.full-frame video { object-fit: contain; }
     #controls { display: none; justify-content: center; align-items: center; gap: 10px; flex-wrap: wrap; padding: 14px; border-top: 1px solid var(--border); background: var(--card); }
     #controls select { background: var(--border); color: var(--fg); border: 1px solid #3a435a; border-radius: 8px; padding: 10px 12px; font-size: 0.94rem; font-weight: 600; cursor: pointer; }
     #controls select:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -1023,10 +1023,10 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
 
     const stage = $('stage');
     const grid = $('grid');
+    let width = 0;
+    let height = 0;
     function layoutTiles() {
       const count = grid.childElementCount;
-      const width = stage.clientWidth;
-      const height = stage.clientHeight;
       if (!count || !width || !height) return;
 
       const gap = parseFloat(getComputedStyle(grid).columnGap);
@@ -1046,15 +1046,19 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       grid.style.width = (columns * side + (columns - 1) * gap) + 'px';
       grid.style.setProperty('--side', side + 'px');
     }
-    new ResizeObserver(layoutTiles).observe(stage);
+    new ResizeObserver(([entry]) => {
+      width = Math.floor(entry.contentRect.width);
+      height = Math.floor(entry.contentRect.height);
+      layoutTiles();
+    }).observe(stage);
     new MutationObserver(layoutTiles).observe(grid, { childList: true });
 
-    function ensureTile(identity, label, isScreen = false) {
+    function ensureTile(identity, label, fullFrame = false) {
       let tile = document.getElementById('tile-' + identity);
       if (!tile) {
         tile = document.createElement('div');
         tile.id = 'tile-' + identity;
-        tile.className = isScreen ? 'tile screen' : 'tile';
+        tile.className = fullFrame ? 'tile full-frame' : 'tile';
         tile.innerHTML = '<div class="media"></div><div class="tile-name"></div>';
         grid.appendChild(tile);
       }
@@ -1124,7 +1128,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
             const tile = ensureTile(
               isScreen ? participant.identity + '-screen' : participant.identity,
               (participant.name || participant.identity) + (isScreen ? ' (画面共有・あなた)' : ' (あなた)'),
-              isScreen,
+              true,
             );
             const media = tile.querySelector('.media');
             media.innerHTML = '';
@@ -1179,7 +1183,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         $('controls').style.display = 'flex';
         $('status').textContent = '参加中 (' + name + ')';
 
-        ensureTile(joinedRoom.localParticipant.identity, name + ' (あなた)');
+        ensureTile(joinedRoom.localParticipant.identity, name + ' (あなた)', true);
         joinedRoom.remoteParticipants.forEach((p) => ensureTile(p.identity, p.name || p.identity));
       } catch (e) {
         $('error').textContent = e.message;

@@ -170,12 +170,12 @@ describe('Admin & Public Hono servers', () => {
     const room = await manager.createRoom({ title: 'Meeting', autoJoinAgent: false });
     const page = await (await createPublicApp(manager).request('/r/' + room.id)).text();
     const script = page.slice(page.indexOf("const stage = $('stage');"), page.indexOf('function ensureTile('));
-    const stage = { clientWidth: 1240, clientHeight: 560 };
+    const stage = { width: 1240, height: 560 };
     const grid = { childElementCount: 4, style: { width: '', setProperty: vi.fn() } };
     const callbacks = new Map<object, () => void>();
     class Observer {
-      constructor(private callback: () => void) {}
-      observe(element: object) { callbacks.set(element, this.callback); }
+      constructor(private callback: (entries: { contentRect: typeof stage }[]) => void) {}
+      observe(element: object) { callbacks.set(element, () => this.callback([{ contentRect: stage }])); }
     }
     runInNewContext(script, {
       $: (id: string) => id === 'stage' ? stage : grid,
@@ -188,7 +188,11 @@ describe('Admin & Public Hono servers', () => {
     grid.childElementCount++;
     callbacks.get(grid)!();
     expect(grid.style.width).toBe('846px');
-    Object.assign(stage, { clientWidth: 374, clientHeight: 650 });
+    Object.assign(stage, { width: 393.6, height: 650 });
+    callbacks.get(stage)!();
+    expect(grid.style.width).toBe('392px');
+    expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '190px');
+    stage.width = 374;
     callbacks.get(stage)!();
     expect(grid.style.width).toBe('374px');
     expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '181px');
