@@ -1274,6 +1274,44 @@ describe('recording lifecycle', () => {
     return { ...data, admin, leader, saved, finish, poll, flush };
   }
 
+  it.each(['manual', 'finish'])('recognizes Go zero time on an active job during %s stop', async mode => {
+    const { rooms, id, rpc, stops, saved, finish, flush } = await meeting();
+    rpc.start = async row => {
+      row.endedAt = '-6795364578871345152';
+      return Response.json(row);
+    };
+    const { recordingAttempt } = await rooms.startRecording(id);
+    expect(recordingAttempt?.state).toBe('active');
+    const attemptId = recordingAttempt!.attemptId;
+    const result = await rooms.recordingAction(attemptId, 'check', () => true);
+    expect(result.state).toBe('active');
+    if (mode === 'finish') {
+      saved.mockResolvedValue(true);
+      await finish(attemptId);
+      await flush();
+      expect(saved).toHaveBeenCalledOnce();
+      expect(rooms.getRoom(id)).toBeNull();
+    } else {
+      expect((await rooms.stopRecording(id, attemptId)).recordingAttempt).toBeUndefined();
+    }
+    expect(stops).toEqual(['job-0']);
+  });
+
+  it.each([
+    ['EGRESS_ACTIVE', '-1'],
+    ['EGRESS_ACTIVE', '1'],
+    ['EGRESS_COMPLETE', '-6795364578871345152'],
+  ])('does not infer a stop or completion for %s with endedAt %s', async (status, endedAt) => {
+    const { rooms, id, rows, stops, saved, finish, flush } = await meeting();
+    const { recordingAttempt } = await rooms.startRecording(id);
+    rows[0] = { ...rows[0], status, endedAt };
+    await finish(recordingAttempt!.attemptId);
+    await flush();
+    expect(stops).toEqual([]);
+    expect(saved).not.toHaveBeenCalled();
+    expect(rooms.getRoom(id)?.finishPhase).toBe('stopping');
+  });
+
   it('keeps a meeting until both the exact Egress and the R2 object are confirmed', async () => {
     const { rooms, admin, id, rpc, rows, stops, saved, finish, poll, flush } = await meeting();
     const { attemptId } = (await rooms.startRecording(id)).recordingAttempt!;

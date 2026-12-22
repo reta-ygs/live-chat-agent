@@ -2,6 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { EgressClient, EgressStatus, ServerError, type EgressInfo } from 'livekit-server-sdk';
 import type { RecordingInfo } from './recordingService.js';
 
+const GO_ZERO_TIME_UNIX_NANOS = BigInt.asIntN(64, BigInt(Date.parse('0001-01-01T00:00:00Z')) * 1_000_000n);
+
+function isUnsetEndTime(endedAt: bigint): boolean {
+  return endedAt === 0n || endedAt === GO_ZERO_TIME_UNIX_NANOS;
+}
+
 const terminal = new Set([
   EgressStatus.EGRESS_COMPLETE,
   EgressStatus.EGRESS_FAILED,
@@ -77,7 +83,7 @@ export class RecordingAttempt {
 
   private observe(result: EgressInfo): RecordingInfo | undefined {
     this.uncertain = false;
-    this.observedActive = result.status === EgressStatus.EGRESS_ACTIVE && result.endedAt === 0n;
+    this.observedActive = result.status === EgressStatus.EGRESS_ACTIVE && isUnsetEndTime(result.endedAt);
     if (!this.observedActive) return;
     if (this.info) return this.info;
     this.info = {
@@ -146,7 +152,7 @@ export class RecordingAttempt {
         this.stopState = 'accepted';
         this.cancelled = true;
       }
-      if (!this.live(current) || current.endedAt !== 0n || this.stopState !== 'unsent') {
+      if (!this.live(current) || !isUnsetEndTime(current.endedAt) || this.stopState !== 'unsent') {
         this.observedActive = false;
         this.uncertain = true;
         return;
@@ -281,7 +287,7 @@ export class RecordingAttempt {
     if (current.status === EgressStatus.EGRESS_ENDING) this.stopState = 'accepted';
     if (
       (this.stopState === 'unsent' || (!automatic && this.stopState === 'rejected')) &&
-      current.status === EgressStatus.EGRESS_ACTIVE && current.endedAt === 0n &&
+      current.status === EgressStatus.EGRESS_ACTIVE && isUnsetEndTime(current.endedAt) &&
       (!automatic || !this.timedOut)
     ) {
       if (!valid()) throw new Error('Recording operation changed.');
