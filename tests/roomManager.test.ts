@@ -37,6 +37,7 @@ const mockState = await vi.hoisted(async () => {
   }
 
   class MockAudioSource {
+    clearQueue = vi.fn();
     captureFrame = vi.fn(async () => {});
     close = vi.fn(async () => {});
 
