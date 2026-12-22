@@ -134,7 +134,24 @@ export function createAdminApp(
     }
   });
 
+  app.post('/api/rooms/:id/finish', async (c) => {
+    const term = leaderStatus.term ?? 0;
+    const authorized = () => leaderStatus.isLeader() && (leaderStatus.term ?? 0) === term;
+    const body = await c.req.json<{term: number; attemptId: string | null; acceptMissing?: boolean}>().catch(() => null);
+    if (!authorized() || body?.term !== term || (body.attemptId !== null && typeof body.attemptId !== 'string')) {
+      return c.json({ error: 'Refresh recording status.' }, 409);
+    }
+    const id = c.req.param('id');
+    try {
+      await rooms.finishRoom(id, body.attemptId, authorized, body.acceptMissing === true);
+      return c.json({ ok: true }, rooms.getRoom(id) ? 202 : 200);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Meeting could not be ended.' }, 409);
+    }
+  });
+
   app.delete('/api/rooms/:id', async (c) => {
+    if (rooms.getRoom(c.req.param('id'))?.finishPhase) return c.json({ error: 'Meeting is ending.' }, 409);
     const unresolved = await rooms.deleteRoom(c.req.param('id'));
     if (unresolved) return c.json({ok:false, error:'Room removed. Recording cleanup unconfirmed.', unresolved},202);
     return c.json({ ok: true });
@@ -498,8 +515,24 @@ const ADMIN_HTML = `<!doctype html>
       </div>\`;
     }
 
+    function finishControls(room, term) {
+      const attempt = room.recordingAttempt;
+      const id = attempt ? "'" + attempt.attemptId + "'" : 'null';
+      const button = (label, acceptMissing = false) =>
+        \`<button class="danger" onclick="finishMeeting('\${room.id}',\${term},\${id},\${acceptMissing})">\${label}</button>\`;
+      if (room.finishPhase === 'stopping') return '<span role="status">録画・録音を停止中（自動照合中）</span>';
+      if (room.finishPhase === 'saving') return '<span role="status">R2 への保存を確認中</span>';
+      if (room.finishPhase === 'failed' || room.finishPhase === 'missing') {
+        const failed = room.finishPhase === 'failed';
+        return '<span role="alert">' + (failed ? '録画・録音が正常に完了しませんでした' : 'R2 への保存を確認できませんでした') +
+          '</span>' + (failed ? '' : button('保存を再確認')) + button('保存未確認のまま終了', true);
+      }
+      return button(attempt ? '録画・録音を停止して会議室を終了' : '会議室を終了');
+    }
+
     let roomRequest = 0;
     let latestRoomResult = 0;
+    let recordingSnapshot;
 
     function showRoomRefreshError(e) {
       $('roomRefreshError').textContent = '会議室一覧を更新できませんでした（' + (e?.message || String(e)) + '）';
@@ -513,6 +546,12 @@ const ADMIN_HTML = `<!doctype html>
         if (request < latestRoomResult) return;
         latestRoomResult = request;
         renderRooms(data);
+        const next = JSON.stringify([
+          ...data.rooms.map(r => r.recordingAttempt?.attemptId).filter(Boolean),
+          ...data.unresolved.map(a => a.attemptId),
+        ]);
+        if (recordingSnapshot !== undefined && next !== recordingSnapshot) void refreshRecordings();
+        recordingSnapshot = next;
         $('roomRefreshError').textContent = '';
       } catch (e) {
         if (request < latestRoomResult) return;
@@ -544,15 +583,15 @@ const ADMIN_HTML = `<!doctype html>
             <button class="secondary" onclick="navigator.clipboard.writeText('\${r.joinUrl}')">URL コピー</button>
           </div>
           <div class="actions">
-            \${r.agentConnected
+            \${r.finishPhase && !r.agentConnected ? '' : r.agentConnected
               ? \`<button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/leave')">AI 退出</button>
                  <button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/mute', 'POST', {muted: \${!r.muted}})">\${r.muted ? 'ミュート解除' : 'ミュート'}</button>\`
               : \`<button onclick="doAction('/api/rooms/\${r.id}/agent/join')">AI 再参加</button>\`}
-            \${r.recordingAttempt
+            \${r.finishPhase ? '' : r.recordingAttempt
               ? recordingControls(r.recordingAttempt, term)
               : \`<button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'mp4'})">録画開始 (MP4)</button>
                  <button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'ogg'})">録音開始 (OGG)</button>\`}
-            <button class="danger" onclick="doAction('/api/rooms/\${r.id}', 'DELETE')">会議室を終了</button>
+            \${finishControls(r, term)}
           </div>
           \${r.agentConnected && r.supportsTextInput ? \`
           <div class="actions" style="margin-top:10px;">
@@ -573,6 +612,11 @@ const ADMIN_HTML = `<!doctype html>
         $('error').textContent = e.message;
       }
       await refreshRooms(true);
+    };
+
+    window.finishMeeting = (id, term, attemptId, acceptMissing) => {
+      if (acceptMissing && !confirm('保存を確認できていないまま会議室を終了しますか？')) return;
+      return window.doAction('/api/rooms/' + id + '/finish', 'POST', {term, attemptId, acceptMissing});
     };
 
     window.sendSay = async (id) => {
@@ -612,14 +656,21 @@ const ADMIN_HTML = `<!doctype html>
       return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
     }
 
+    let recordingRequest = 0;
+    let lastRecordingRefresh = 0;
+
     async function refreshRecordings() {
+      const request = ++recordingRequest;
+      lastRecordingRefresh = Date.now();
       const el = $('recordingsContainer');
       if (!cfg?.recordingConfigured) {
         el.textContent = 'R2 が未設定です（R2_ACCOUNT_ID / R2_BUCKET / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY を設定すると一覧・再生できます）。';
         return;
       }
       try {
-        const { recordings } = await (await fetch('/api/recordings')).json();
+        const result = await api('/api/recordings', 'GET');
+        if (request !== recordingRequest) return;
+        const recordings = result.recordings.filter(rec => rec.kind === 'video' || rec.kind === 'audio');
         if (!recordings.length) {
           el.textContent = '保存された録画・録音はまだありません。';
           return;
@@ -642,7 +693,7 @@ const ADMIN_HTML = `<!doctype html>
           \`;
         }).join('');
       } catch (e) {
-        el.textContent = '録画一覧の取得に失敗しました: ' + e.message;
+        if (request === recordingRequest) el.textContent = '録画一覧の取得に失敗しました: ' + e.message;
       }
     }
 
@@ -674,6 +725,7 @@ const ADMIN_HTML = `<!doctype html>
           await Promise.all([refreshRooms(), refreshRecordings()]);
         } else {
           await refreshRooms();
+          if (Date.now() - lastRecordingRefresh >= 30000) await refreshRecordings();
         }
       } catch (e) {
         if (!cfg) showRoomRefreshError(e);

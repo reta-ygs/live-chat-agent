@@ -18,6 +18,7 @@ type StopRequest =
 export class RecordingAttempt {
   readonly started: Promise<RecordingInfo | undefined>;
   closed = false;
+  completed = false;
   cancelled = false;
   private uncertain = false;
   private observedActive = false;
@@ -36,7 +37,7 @@ export class RecordingAttempt {
     private readonly client: EgressClient,
     private readonly commandClient: EgressClient,
     private readonly roomName: string,
-    private readonly path: string,
+    readonly path: string,
     readonly attemptId: string,
     start: Promise<EgressInfo>,
     private readonly details: Pick<RecordingInfo, 'format' | 'filepath'>,
@@ -89,6 +90,10 @@ export class RecordingAttempt {
     return this.info;
   }
 
+  get startSettled(): boolean {
+    return this.settled;
+  }
+
   get inFlight(): boolean {
     return Boolean(this.checking) || this.busy;
   }
@@ -113,7 +118,7 @@ export class RecordingAttempt {
     };
   }
 
-  async check(valid: () => boolean, clear: boolean): Promise<RecordingInfo | undefined> {
+  async check(valid: () => boolean, clear: boolean, background = false): Promise<RecordingInfo | undefined> {
     if (!this.settled || this.busy || this.checking || (clear && this.closed))
       throw new Error('Recording operation busy.');
     if (this.closed) return;
@@ -129,7 +134,7 @@ export class RecordingAttempt {
         if (history !== undefined) {
           if (clear && history !== previous) throw new Error('Recording history changed.');
           if (clear) this.closed = true;
-          else this.checkedHistory = history;
+          else if (!background) this.checkedHistory = history;
           return;
         }
       }
@@ -195,6 +200,7 @@ export class RecordingAttempt {
 
   private finish(result: EgressInfo): boolean {
     if (!terminal.has(result.status) || !(result.endedAt > 0n)) return false;
+    this.completed = result.status === EgressStatus.EGRESS_COMPLETE;
     this.history.set(result.egressId, this.path);
     this.closed = true;
     if (this.info) {
