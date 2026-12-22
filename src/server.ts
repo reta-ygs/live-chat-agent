@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   BOT_MODES,
-  getApiKeyForProvider,
+  getProviderCredential,
   getVoiceOptionsForProvider,
   MODE_PRESETS,
   PROVIDER_OPTIONS,
@@ -68,7 +68,7 @@ export function createAdminApp(
   attachReadinessAndLeaderGuard(app, leaderStatus);
 
   app.get('/api/config', (c) => {
-    const availableProviders = PROVIDER_OPTIONS.filter(p => getApiKeyForProvider(p, config));
+    const availableProviders = PROVIDER_OPTIONS.filter(p => getProviderCredential(p, config));
     return c.json({
       publicBaseUrl: config.publicBaseUrl,
       livekitConfigured: rooms.isLiveKitConfigured(),

@@ -41,7 +41,18 @@ Kubernetes では Workload Identity Federation の外部アカウント設定を
 
 ### GPT-Live-1.2 で日本語の会議に参加する
 
-`OPENAI_API_KEY` を設定すると、管理画面で会議室ごとに「GPT-Live-1.2」を選べます。
+OpenAI の認証を設定すると、管理画面で会議室ごとに「GPT-Live-1.2」を選べます。
+ローカルでは `OPENAI_API_KEY` を使用できます。
+Kubernetes では固定キーの代わりに [OpenAI Workload Identity Federation](https://developers.openai.com/api/docs/guides/workload-identity-federation/kubernetes) を利用できます。
+
+- `OPENAI_IDENTITY_PROVIDER_ID`: OpenAI に登録した OIDC プロバイダーの ID
+- `OPENAI_SERVICE_ACCOUNT_ID`: マッピング先の OpenAI サービスアカウントの ID
+- `OPENAI_IDENTITY_TOKEN_FILE`: OpenAI 用の audience で発行した短期 JWT の読み取り専用マウント先
+
+3 項目をすべて指定し、`OPENAI_API_KEY` は設定しないでください。
+OpenAI Realtime と GPT-Live は AI が参加するたびにファイルを読み直し、短期アクセストークンを取得します。
+交換に失敗した場合は、その参加を中止します。
+
 Gemini の認証も設定済みの場合、既定は Gemini Live 1 のままです。
 日本語の声は `harema`（既定）と `shida` から選択できます。
 OpenAI Realtime のモデルや音声の設定は引き継ぎません。

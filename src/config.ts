@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { loadOpenAICredential, type ProviderCredential } from './openaiCredential.js';
 
 export const PROVIDER_OPTIONS = ['gemini', 'gemini-duplex', 'openai', 'openai-live'] as const;
 export type VoiceProvider = (typeof PROVIDER_OPTIONS)[number];
@@ -119,7 +120,7 @@ export interface AppConfig {
   geminiApiKey?: string;
   geminiModel: string;
   defaultGeminiVoice: GeminiVoice;
-  openaiApiKey?: string;
+  openaiCredential?: ProviderCredential;
   openaiModel: string;
   defaultOpenaiVoice: OpenAIVoice;
   allowInterruption: boolean;
@@ -173,8 +174,8 @@ export function resolveVoiceForProvider(
   return provider === 'openai' ? config.defaultOpenaiVoice : config.defaultGeminiVoice;
 }
 
-export function getApiKeyForProvider(provider: VoiceProvider, config: AppConfig): string | undefined {
-  return isOpenAI(provider) ? config.openaiApiKey : config.geminiApiKey;
+export function getProviderCredential(provider: VoiceProvider, config: AppConfig): ProviderCredential | undefined {
+  return isOpenAI(provider) ? config.openaiCredential : config.geminiApiKey;
 }
 
 export function getModelForProvider(provider: VoiceProvider, config: AppConfig): string {
@@ -202,9 +203,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const livekitApiSecret = env.LIVEKIT_API_SECRET?.trim() || '';
 
   const geminiApiKey = env.GEMINI_API_KEY?.trim() || undefined;
-  const openaiApiKey = env.OPENAI_API_KEY?.trim() || undefined;
-  if (!geminiApiKey && !openaiApiKey) {
-    throw new Error('At least one of GEMINI_API_KEY or OPENAI_API_KEY is required.');
+  const openaiCredential = loadOpenAICredential(env);
+  if (!geminiApiKey && !openaiCredential) {
+    throw new Error('Set GEMINI_API_KEY or OPENAI_API_KEY, or configure OpenAI workload identity.');
   }
 
   const rawDefaultProvider = env.DEFAULT_PROVIDER?.trim().toLowerCase();
@@ -218,8 +219,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     if (!isOpenAI(rawDefaultProvider) && !geminiApiKey) {
       throw new Error('Gemini requires GEMINI_API_KEY or GEMINI_SECRET_RESOURCE.');
     }
-    if (isOpenAI(rawDefaultProvider) && !openaiApiKey) {
-      throw new Error(`DEFAULT_PROVIDER is "${rawDefaultProvider}" but OPENAI_API_KEY is not set.`);
+    if (isOpenAI(rawDefaultProvider) && !openaiCredential) {
+      throw new Error(`DEFAULT_PROVIDER is "${rawDefaultProvider}" but neither OPENAI_API_KEY nor OpenAI workload identity is configured.`);
     }
     defaultProvider = rawDefaultProvider;
   } else {
@@ -275,7 +276,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     geminiApiKey,
     geminiModel: env.GEMINI_MODEL?.trim() || 'gemini-live-1',
     defaultGeminiVoice,
-    openaiApiKey,
+    openaiCredential,
     openaiModel: env.OPENAI_REALTIME_MODEL?.trim() || 'gpt-realtime',
     defaultOpenaiVoice,
     allowInterruption: parseBoolEnv(env.ALLOW_INTERRUPTION, true),

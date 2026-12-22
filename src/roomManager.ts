@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
+import type { ProviderCredential } from './openaiCredential.js';
 import { AccessToken } from 'livekit-server-sdk';
 import {
   buildSystemInstruction,
-  getApiKeyForProvider,
+  getProviderCredential,
   getModelForProvider,
   isBotMode,
   isRecordingFormat,
@@ -141,8 +142,7 @@ export class RoomManager {
 
     const provider =
       req.provider && isVoiceProvider(req.provider) ? req.provider : this.config.defaultProvider;
-    const apiKey = getApiKeyForProvider(provider, this.config);
-    if (!apiKey) {
+    if (!getProviderCredential(provider, this.config)) {
       throw new Error(`API key for provider "${provider}" is not configured.`);
     }
 
@@ -243,15 +243,15 @@ export class RoomManager {
     if (room.agent) return this.toSummary(room);
     if (room.pendingJoin) return await room.pendingJoin;
 
-    const apiKey = getApiKeyForProvider(room.provider, this.config);
-    if (!apiKey) {
+    const credential = getProviderCredential(room.provider, this.config);
+    if (!credential) {
       throw new Error(`API key for provider "${room.provider}" is not configured.`);
     }
 
     room.joinCancelled = false;
 
     let joinPromise!: Promise<RoomSummary>;
-    joinPromise = this.runAgentJoin(id, room, apiKey).finally(() => {
+    joinPromise = this.runAgentJoin(id, room, credential).finally(() => {
       if (room.pendingJoin === joinPromise) {
         room.pendingJoin = null;
       }
@@ -263,7 +263,7 @@ export class RoomManager {
   private async runAgentJoin(
     id: string,
     room: ManagedRoom,
-    apiKey: string,
+    credential: ProviderCredential,
   ): Promise<RoomSummary> {
     let agentSession: LiveKitAgentSession | null = null;
     try {
@@ -279,6 +279,7 @@ export class RoomManager {
         canSubscribe: true,
       });
       const token = await at.toJwt();
+      const apiKey = typeof credential === 'function' ? await credential() : credential;
 
       if (this.rooms.get(id) !== room || room.deleting) {
         throw new Error('Room not found.');
