@@ -754,9 +754,10 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
   <style>
     :root { color-scheme: dark; --bg: #0f1117; --card: #181c26; --border: #2a3142; --fg: #e6eaf2; --muted: #9aa4b8; --accent: #5b8cff; --danger: #e55353; --ok: #3fb950; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); min-height: 100vh; display: flex; flex-direction: column; }
-    header { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
-    main { flex: 1; padding: 20px; display: flex; flex-direction: column; gap: 16px; max-width: 1200px; width: 100%; margin: 0 auto; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+    header { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    header > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    main { flex: 1; min-height: 0; padding: clamp(8px, 2vw, 20px); display: flex; flex-direction: column; overflow: auto; }
     .join-card { max-width: 420px; margin: 60px auto; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 24px; width: 100%; }
     input { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 1rem; margin: 10px 0 14px; }
     button { border: none; border-radius: 8px; padding: 10px 16px; font-size: 0.94rem; cursor: pointer; background: var(--accent); color: #fff; font-weight: 600; }
@@ -764,11 +765,16 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     button.danger { background: var(--danger); }
     button.active { background: var(--ok); color: #0b110d; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
-    #grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; flex: 1; }
-    .tile { background: var(--card); border: 2px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; justify-content: space-between; min-height: 180px; position: relative; overflow: hidden; }
+    #stage { flex: 1; min-height: 0; overflow: auto; }
+    #grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: auto; flex: none; max-width: 100%; }
+    .tile { width: var(--side); aspect-ratio: 1; min-width: 0; background: var(--card); border: 2px solid var(--border); border-radius: 14px; display: grid; place-items: center; position: relative; overflow: hidden; }
     .tile.speaking { border-color: var(--ok); }
-    .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; border-radius: 8px; }
-    .tile-name { font-size: 0.9rem; font-weight: 600; margin-top: 8px; }
+    .media { position: absolute; inset: 0; }
+    .tile video { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .tile-name { max-width: calc(100% - 16px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+    .media:not(:empty) + .tile-name { position: absolute; left: 8px; bottom: 8px; padding: 4px 8px; background: #000a; border-radius: 6px; font-size: 0.875rem; }
+    .tile.screen .media { bottom: 40px; }
+    .tile.screen video { object-fit: contain; }
     #controls { display: none; justify-content: center; align-items: center; gap: 10px; flex-wrap: wrap; padding: 14px; border-top: 1px solid var(--border); background: var(--card); }
     #controls select { background: var(--border); color: var(--fg); border: 1px solid #3a435a; border-radius: 8px; padding: 10px 12px; font-size: 0.94rem; font-weight: 600; cursor: pointer; }
     #controls select:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -790,7 +796,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       <div id="error" class="error"></div>
     </div>
 
-    <div id="grid" style="display:none;"></div>
+    <div id="stage" style="display:none;"><div id="grid"></div></div>
     <div id="audioContainer" style="display:none;"></div>
   </main>
 
@@ -1014,16 +1020,46 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       }
     }
 
-    function ensureTile(identity, label) {
+    const stage = $('stage');
+    const grid = $('grid');
+    function layoutTiles() {
+      const count = grid.childElementCount;
+      const width = stage.clientWidth;
+      const height = stage.clientHeight;
+      if (!count || !width || !height) return;
+
+      const gap = parseFloat(getComputedStyle(grid).columnGap);
+      const minSide = Math.min(120, width);
+      const availableWidth = Math.min(width, height * 2);
+      const maxColumns = Math.min(count, Math.floor((width + gap) / (minSide + gap)));
+      let columns = maxColumns;
+      let side = minSide;
+      for (let cols = 1; cols <= maxColumns; cols++) {
+        const rows = Math.ceil(count / cols);
+        const size = Math.floor(Math.min((availableWidth + gap) / cols, (height + gap) / rows) - gap);
+        if (size > side) {
+          columns = cols;
+          side = size;
+        }
+      }
+      grid.style.width = (columns * side + (columns - 1) * gap) + 'px';
+      grid.style.setProperty('--side', side + 'px');
+    }
+    new ResizeObserver(layoutTiles).observe(stage);
+    new MutationObserver(layoutTiles).observe(grid, { childList: true });
+
+    function ensureTile(identity, label, isScreen = false) {
       let tile = document.getElementById('tile-' + identity);
       if (!tile) {
         tile = document.createElement('div');
         tile.id = 'tile-' + identity;
-        tile.className = 'tile';
-        tile.innerHTML = '<div class="media" style="flex:1; display:flex; align-items:center; justify-content:center;"></div><div class="tile-name"></div>';
-        $('grid').appendChild(tile);
+        tile.className = isScreen ? 'tile screen' : 'tile';
+        tile.innerHTML = '<div class="media"></div><div class="tile-name"></div>';
+        grid.appendChild(tile);
       }
-      tile.querySelector('.tile-name').textContent = label || identity;
+      const name = tile.querySelector('.tile-name');
+      name.textContent = label || identity;
+      name.title = name.textContent;
       return tile;
     }
 
@@ -1068,6 +1104,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
             const tile = ensureTile(
               isScreen ? participant.identity + '-screen' : participant.identity,
               (participant.name || participant.identity) + (isScreen ? ' (画面共有)' : ''),
+              isScreen,
             );
             const media = tile.querySelector('.media');
             media.innerHTML = '';
@@ -1086,6 +1123,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
             const tile = ensureTile(
               isScreen ? participant.identity + '-screen' : participant.identity,
               (participant.name || participant.identity) + (isScreen ? ' (画面共有・あなた)' : ' (あなた)'),
+              isScreen,
             );
             const media = tile.querySelector('.media');
             media.innerHTML = '';
@@ -1126,7 +1164,8 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
           $('screenBtn').className = 'secondary';
           $('status').textContent = '切断されました';
           $('controls').style.display = 'none';
-          $('grid').style.display = 'none';
+          stage.style.display = 'none';
+          grid.replaceChildren();
           $('joinCard').style.display = 'block';
           $('joinBtn').disabled = false;
         });
@@ -1135,7 +1174,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         await joinedRoom.localParticipant.setMicrophoneEnabled(true);
 
         $('joinCard').style.display = 'none';
-        $('grid').style.display = 'grid';
+        stage.style.display = 'flex';
         $('controls').style.display = 'flex';
         $('status').textContent = '参加中 (' + name + ')';
 

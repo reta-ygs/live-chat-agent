@@ -165,6 +165,39 @@ describe('Admin & Public Hono servers', () => {
     }
   });
 
+  it('fits square meeting tiles to joins, screen sharing and portrait rotation', async () => {
+    const manager = new RoomManager(config);
+    const room = await manager.createRoom({ title: 'Meeting', autoJoinAgent: false });
+    const page = await (await createPublicApp(manager).request('/r/' + room.id)).text();
+    const script = page.slice(page.indexOf("const stage = $('stage');"), page.indexOf('function ensureTile('));
+    const stage = { clientWidth: 1240, clientHeight: 560 };
+    const grid = { childElementCount: 4, style: { width: '', setProperty: vi.fn() } };
+    const callbacks = new Map<object, () => void>();
+    class Observer {
+      constructor(private callback: () => void) {}
+      observe(element: object) { callbacks.set(element, this.callback); }
+    }
+    runInNewContext(script, {
+      $: (id: string) => id === 'stage' ? stage : grid,
+      getComputedStyle: () => ({ columnGap: '12px' }),
+      ResizeObserver: Observer, MutationObserver: Observer,
+    });
+    callbacks.get(stage)!();
+    expect(grid.style.width).toBe('560px');
+    expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '274px');
+    grid.childElementCount++;
+    callbacks.get(grid)!();
+    expect(grid.style.width).toBe('846px');
+    Object.assign(stage, { clientWidth: 374, clientHeight: 650 });
+    callbacks.get(stage)!();
+    expect(grid.style.width).toBe('374px');
+    expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '181px');
+    grid.childElementCount = 2;
+    callbacks.get(grid)!();
+    expect(grid.style.width).toBe('319px');
+    expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '319px');
+  });
+
   it('returns 404 for unknown room on public app', async () => {
     const res = await publicApp.request('/r/nonexistent');
     expect(res.status).toBe(404);
