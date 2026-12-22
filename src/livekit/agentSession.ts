@@ -22,7 +22,7 @@ const MIC_RMS_THRESHOLD = 330;
 const MIC_ONSET_MS = 80;
 const MIC_HOLD_MS = 160;
 
-function microphoneDetector(sampleRate: number) {
+function microphoneActivity(sampleRate: number) {
   let voicedMs = 0;
   let previousAt = 0;
   return (samples: Int16Array, now: number) => {
@@ -33,7 +33,7 @@ function microphoneDetector(sampleRate: number) {
     voicedMs = energy / samples.length >= MIC_RMS_THRESHOLD ** 2
       ? voicedMs + samples.length * 1000 / sampleRate
       : 0;
-    return voicedMs >= MIC_ONSET_MS;
+    return voicedMs;
   };
 }
 
@@ -244,8 +244,8 @@ export class LiveKitAgentSession {
   }
 
   private async pumpAudioTrack(track: RemoteTrack, microphone: boolean): Promise<void> {
-    const detectSpeech = microphone && this.inputMixer && this.options.allowInterruption
-      ? microphoneDetector(this.options.provider.inputSampleRate)
+    const measureVoicedMs = microphone && this.inputMixer && this.options.allowInterruption
+      ? microphoneActivity(this.options.provider.inputSampleRate)
       : undefined;
     const stream = new AudioStream(track, {
       sampleRate: this.options.provider.inputSampleRate,
@@ -261,8 +261,10 @@ export class LiveKitAgentSession {
         if (this.inputMixer) {
           this.inputMixer.push(track, frame.data);
           const now = performance.now();
-          if (detectSpeech?.(frame.data, now)) {
-            if (now >= this.yieldUntil) this.interruptPlayback();
+          const voicedMs = measureVoicedMs?.(frame.data, now) ?? 0;
+          const yielding = now < this.yieldUntil;
+          if (voicedMs >= MIC_ONSET_MS || (yielding && voicedMs > 0)) {
+            if (!yielding) this.interruptPlayback();
             this.yieldUntil = now + MIC_HOLD_MS;
           }
           continue;

@@ -315,8 +315,9 @@ it.each([true, false])('handles sustained microphone input with interruption=%s'
   expect(livekit.clear).toHaveBeenCalledTimes(allowInterruption ? 1 : 0);
   expect(provider.sendAudioPcm).toHaveBeenCalledTimes(7);
   expect(provider.sendAudioPcm.mock.lastCall![0].readInt16LE()).toBe(2000);
+  for (const level of [0, 0, 0, 0, 0, 0, 2000, 0, 0]) await feed(level);
   agent.enqueuePcm24k(Buffer.alloc(960, 1));
-  await vi.advanceTimersByTimeAsync(180);
+  await vi.advanceTimersByTimeAsync(100);
   expect(livekit.capture).toHaveBeenCalledTimes(allowInterruption ? 0 : 1);
   agent.enqueuePcm24k(Buffer.alloc(960, 2));
   await vi.advanceTimersByTimeAsync(40);
