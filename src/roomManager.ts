@@ -344,6 +344,7 @@ export class RoomManager {
         token,
         provider,
         enableScreenVision: room.enableScreenVision,
+        allowInterruption: this.config.allowInterruption,
         screenVisionIntervalMs: this.config.screenVisionIntervalMs,
         onDisconnected: (reason) => {
           if (

@@ -4,6 +4,7 @@ import { RoomManager } from '../src/roomManager.js';
 import { createAdminApp } from '../src/server.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createRealtimeProvider } from '../src/providers/index.js';
+import { LiveKitAgentSession } from '../src/livekit/agentSession.js';
 import { PcmMixer } from '../src/livekit/pcmMixer.js';
 
 type MockSocket = EventEmitter & {
@@ -14,16 +15,26 @@ type MockSocket = EventEmitter & {
 };
 
 const sockets = vi.hoisted(() => [] as MockSocket[]);
-const livekit = vi.hoisted(() => ({ rooms: [] as EventEmitter[], capture: vi.fn() }));
+const livekit = vi.hoisted(() => ({
+  rooms: [] as EventEmitter[], capture: vi.fn(), clear: vi.fn(), connect: vi.fn(),
+  mic: { kind: 1, setSubscribed: vi.fn() },
+  camera: { kind: 2, setSubscribed: vi.fn() },
+}));
 vi.mock('@livekit/rtc-node', async () => {
   const { EventEmitter } = await import('node:events');
   return {
     Room: class extends EventEmitter {
       localParticipant = { publishTrack: vi.fn() };
-      async connect() { livekit.rooms.push(this); }
+      remoteParticipants = new Map([['speaker', { trackPublications: [livekit.mic, livekit.camera] }]]);
+      async connect(...args: unknown[]) {
+        livekit.connect(...args);
+        livekit.rooms.push(this);
+      }
       async disconnect() {}
     },
     AudioSource: class {
+      queuedDuration = 0;
+      clearQueue = livekit.clear;
       captureFrame = livekit.capture;
       async close() {}
     },
@@ -33,7 +44,10 @@ vi.mock('@livekit/rtc-node', async () => {
     },
     AudioFrame: class { constructor(readonly data: Int16Array) {} },
     LocalAudioTrack: { createAudioTrack: () => ({ close: vi.fn() }) },
-    RoomEvent: { TrackSubscribed: 'track', Disconnected: 'disconnected' },
+    RoomEvent: {
+      TrackPublished: 'published', TrackSubscribed: 'track', Disconnected: 'disconnected',
+      Reconnected: 'reconnected',
+    },
     TrackKind: { KIND_AUDIO: 1, KIND_VIDEO: 2 },
     TrackPublishOptions: class {},
     TrackSource: { SOURCE_MICROPHONE: 1 },
@@ -61,6 +75,7 @@ vi.mock('ws', async () => {
 
 afterEach(() => {
   livekit.rooms.length = 0;
+  vi.clearAllMocks();
   livekit.capture.mockReset();
   sockets.length = 0;
   vi.useRealTimers();
@@ -208,7 +223,7 @@ it.each([
   ['facilitator', 'medium', 'harema'],
   ['casual', 'medium', 'harema'],
 ])('connects a %s meeting with a single mixed audio stream', async (mode, eagerness, voice) => {
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   livekit.capture.mockResolvedValue(undefined);
   const config = loadConfig({
     GEMINI_API_KEY: 'test-gemini',
@@ -254,10 +269,62 @@ it.each([
     type: 'session.input_audio.append',
     audio: Buffer.from(new Int16Array(480).fill(150).buffer).toString('base64'),
   });
+  await vi.advanceTimersByTimeAsync(20);
   expect(livekit.capture).toHaveBeenCalledTimes(1);
   await manager.leaveAgent(room.id);
-  expect(socket.sent[2]).toEqual({ type: 'session.close' });
+  expect(socket.sent[3]).toEqual({ type: 'session.close' });
   socket.emit('message', '{"type":"session.closed"}');
   await vi.advanceTimersByTimeAsync(40);
-  expect(socket.sent).toHaveLength(3);
+  expect(socket.sent).toHaveLength(4);
+});
+
+it.each([true, false])('handles sustained microphone input with interruption=%s', async allowInterruption => {
+  vi.useFakeTimers();
+  const provider = {
+    provider: 'openai-live' as const, inputSampleRate: 24000 as const, supportsVideoFrames: false,
+    connect: vi.fn(async () => {}), sendAudioPcm: vi.fn(), sendText: vi.fn(), close: vi.fn(), isOpen: () => true,
+  };
+  const agent = new LiveKitAgentSession({
+    provider, token: 'test', livekitUrl: 'wss://example.test',
+    enableScreenVision: false, screenVisionIntervalMs: 500, allowInterruption,
+  });
+  await agent.start();
+  const room = livekit.rooms[0];
+  expect(livekit.connect).toHaveBeenCalledWith('wss://example.test', 'test', expect.objectContaining({ autoSubscribe: false }));
+  expect(livekit.mic.setSubscribed).toHaveBeenCalledWith(true);
+  expect(livekit.camera.setSubscribed).not.toHaveBeenCalled();
+  const newMic = { kind: 1, setSubscribed: vi.fn() };
+  room.emit('published', livekit.camera);
+  room.emit('published', newMic);
+  expect(livekit.camera.setSubscribed).not.toHaveBeenCalled();
+  expect(newMic.setSubscribed).toHaveBeenCalledWith(true);
+  room.emit('reconnected');
+  expect(livekit.mic.setSubscribed).toHaveBeenCalledTimes(2);
+
+  let controller!: ReadableStreamDefaultController;
+  const track = new ReadableStream({ start(c) { controller = c; } });
+  room.emit('track', Object.assign(track, { kind: 1 }), { source: 1 }, { identity: 'speaker' });
+  const feed = async (level: number) => {
+    controller.enqueue({ data: new Int16Array(480).fill(level) });
+    await vi.advanceTimersByTimeAsync(20);
+  };
+  for (const level of [2000, 100, 2000, 2000, 2000]) await feed(level);
+  expect(livekit.clear).not.toHaveBeenCalled();
+  await feed(2000);
+  await feed(2000);
+  expect(livekit.clear).toHaveBeenCalledTimes(allowInterruption ? 1 : 0);
+  expect(provider.sendAudioPcm).toHaveBeenCalledTimes(7);
+  expect(provider.sendAudioPcm.mock.lastCall![0].readInt16LE()).toBe(2000);
+  for (const level of [0, 0, 0, 0, 0, 0, 2000, 0, 0]) await feed(level);
+  agent.enqueuePcm24k(Buffer.alloc(960, 1));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(livekit.capture).toHaveBeenCalledTimes(allowInterruption ? 0 : 1);
+  agent.enqueuePcm24k(Buffer.alloc(960, 2));
+  await vi.advanceTimersByTimeAsync(40);
+  expect(livekit.capture.mock.lastCall![0].data[0]).toBe(514);
+  agent.setMuted(true);
+  expect(livekit.clear).toHaveBeenCalledTimes(allowInterruption ? 2 : 1);
+  controller.close();
+  await agent.stop();
+  expect(vi.getTimerCount()).toBe(0);
 });

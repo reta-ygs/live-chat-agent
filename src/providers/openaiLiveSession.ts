@@ -40,7 +40,9 @@ export class OpenAILiveSession implements RealtimeProvider {
             instructions: [
               systemInstruction,
               '音声のみで参加しています。',
-              '参加者同士の会話を自分への質問と取り違えず、発言が重なったら人間に譲ってください。',
+              '参加者同士の会話を自分への質問と取り違えないでください。',
+              '参加者が話し始めたら、文の途中でもすぐに話すのをやめ、最後まで聞いてください。',
+              '訂正や話題の変更があったら、古い回答や遅れて届いた結果を読み上げず、直近の話題を優先してください。',
               '議論の要約や複雑な推論が必要な場合はバックエンドに依頼してください。',
             ].join('\n'),
             speech_eagerness: speechEagerness ?? 'medium',

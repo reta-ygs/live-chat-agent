@@ -1,5 +1,4 @@
 import {
-  AudioFrame,
   AudioSource,
   AudioStream,
   LocalAudioTrack,
@@ -17,18 +16,33 @@ import {
 import jpeg from 'jpeg-js';
 import { PcmMixer } from './pcmMixer.js';
 import type { RealtimeProvider } from '../providers/types.js';
+import { AudioPlayout, FRAME_MS, OUTPUT_SAMPLE_RATE } from './audioPlayout.js';
 
-const OUTPUT_SAMPLE_RATE = 24000;
-const OUTPUT_CHANNELS = 1;
-const FRAME_MS = 20;
-const SAMPLES_PER_FRAME = (OUTPUT_SAMPLE_RATE * FRAME_MS) / 1000; // 480 samples
-const BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2; // 960 bytes (int16)
+const MIC_RMS_THRESHOLD = 330;
+const MIC_ONSET_MS = 80;
+const MIC_HOLD_MS = 160;
+
+function microphoneActivity(sampleRate: number) {
+  let voicedMs = 0;
+  let previousAt = 0;
+  return (samples: Int16Array, now: number) => {
+    if (now - previousAt > FRAME_MS * 3) voicedMs = 0;
+    previousAt = now;
+    let energy = 0;
+    for (const sample of samples) energy += sample * sample;
+    voicedMs = energy / samples.length >= MIC_RMS_THRESHOLD ** 2
+      ? voicedMs + samples.length * 1000 / sampleRate
+      : 0;
+    return voicedMs;
+  };
+}
 
 export interface LiveKitAgentSessionOptions {
   livekitUrl: string;
   token: string;
   provider: RealtimeProvider;
   enableScreenVision: boolean;
+  allowInterruption: boolean;
   screenVisionIntervalMs: number;
   onDisconnected?: (reason: string) => void;
 }
@@ -39,10 +53,9 @@ export class LiveKitAgentSession {
   private audioSource: AudioSource | null = null;
   private localTrack: LocalAudioTrack | null = null;
   private readonly inputMixer?: PcmMixer;
-  private readonly pcmQueue: Buffer[] = [];
-
-  private pendingChunk: Buffer = Buffer.alloc(0);
-  private playbackTimer: NodeJS.Timeout | null = null;
+  private readonly playout = new AudioPlayout();
+  private inputTimer?: NodeJS.Timeout;
+  private yieldUntil = 0;
   private muted = false;
   private screenVisionEnabled: boolean;
   private closed = false;
@@ -77,7 +90,7 @@ export class LiveKitAgentSession {
       ) => {
         if (track.kind === TrackKind.KIND_AUDIO) {
           console.log(`[LiveKit] Subscribed audio from ${participant.identity}`);
-          void this.pumpAudioTrack(track);
+          void this.pumpAudioTrack(track, publication.source === TrackSource.SOURCE_MICROPHONE);
         } else if (track.kind === TrackKind.KIND_VIDEO) {
           const isScreen = publication.source === TrackSource.SOURCE_SCREENSHARE;
           console.log(
@@ -89,6 +102,22 @@ export class LiveKitAgentSession {
         }
       },
     );
+
+    const audioOnly = !this.options.provider.supportsVideoFrames;
+    const subscribeAudio = (publication: RemoteTrackPublication) => {
+      if (!this.closed && publication.kind === TrackKind.KIND_AUDIO && !publication.subscribed) {
+        publication.setSubscribed(true);
+      }
+    };
+    const subscribeExisting = () => {
+      for (const participant of this.room.remoteParticipants.values()) {
+        participant.trackPublications.forEach(subscribeAudio);
+      }
+    };
+    if (audioOnly) {
+      this.room.on(RoomEvent.TrackPublished, subscribeAudio);
+      this.room.on(RoomEvent.Reconnected, subscribeExisting);
+    }
 
     this.room.on(RoomEvent.Disconnected, (reason) => {
       if (!this.closed) {
@@ -122,7 +151,7 @@ export class LiveKitAgentSession {
       }
 
       const roomConnect = this.room.connect(this.options.livekitUrl, this.options.token, {
-        autoSubscribe: true,
+        autoSubscribe: !audioOnly,
         dynacast: true,
       });
       roomConnect
@@ -138,7 +167,8 @@ export class LiveKitAgentSession {
         throw new Error('LiveKit agent session was closed during startup.');
       }
 
-      this.audioSource = new AudioSource(OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS);
+      if (audioOnly) subscribeExisting();
+      this.audioSource = new AudioSource(OUTPUT_SAMPLE_RATE, 1);
       const localTrack = LocalAudioTrack.createAudioTrack('ai-voice', this.audioSource);
       this.localTrack = localTrack;
       const publishOptions = new TrackPublishOptions({
@@ -153,7 +183,8 @@ export class LiveKitAgentSession {
         throw new Error('LiveKit agent session was closed during startup.');
       }
 
-      this.startPlaybackLoop();
+      this.playout.start(this.audioSource);
+      if (this.inputMixer) this.startInputClock(this.inputMixer);
       console.log(`[LiveKit] AI Agent joined room "${this.room.name}"`);
     } catch (err) {
       await this.stop().catch(() => {});
@@ -165,12 +196,12 @@ export class LiveKitAgentSession {
 
   enqueuePcm24k(pcm24kMono: Buffer): void {
     if (this.closed || this.muted || pcm24kMono.length === 0) return;
-    this.pcmQueue.push(pcm24kMono);
+    if (performance.now() < this.yieldUntil) return;
+    this.playout.enqueue(pcm24kMono);
   }
 
   interruptPlayback(): void {
-    this.pcmQueue.length = 0;
-    this.pendingChunk = Buffer.alloc(0);
+    this.playout.interrupt();
   }
 
   setMuted(muted: boolean): void {
@@ -199,39 +230,23 @@ export class LiveKitAgentSession {
     this.options.provider.sendText(text);
   }
 
-  private startPlaybackLoop(): void {
-    this.playbackTimer = setInterval(() => {
+  private startInputClock(mixer: PcmMixer): void {
+    let deadline = performance.now() + FRAME_MS;
+    const tick = () => {
       if (this.closed) return;
-
-      if (this.inputMixer) this.options.provider.sendAudioPcm(this.inputMixer.mix());
-
-      while (this.pendingChunk.length < BYTES_PER_FRAME && this.pcmQueue.length > 0) {
-        const next = this.pcmQueue.shift()!;
-        this.pendingChunk =
-          this.pendingChunk.length === 0 ? next : Buffer.concat([this.pendingChunk, next]);
-      }
-
-      if (this.pendingChunk.length < BYTES_PER_FRAME) {
-        return;
-      }
-
-      const slice = this.pendingChunk.subarray(0, BYTES_PER_FRAME);
-      this.pendingChunk = this.pendingChunk.subarray(BYTES_PER_FRAME);
-
-      const int16 = new Int16Array(SAMPLES_PER_FRAME);
-      for (let i = 0; i < SAMPLES_PER_FRAME; i++) {
-        int16[i] = slice.readInt16LE(i * 2);
-      }
-
-      const audioSource = this.audioSource;
-      if (!audioSource) return;
-
-      const frame = new AudioFrame(int16, OUTPUT_SAMPLE_RATE, OUTPUT_CHANNELS, SAMPLES_PER_FRAME);
-      void audioSource.captureFrame(frame).catch(() => {});
-    }, FRAME_MS);
+      this.options.provider.sendAudioPcm(mixer.mix());
+      const now = performance.now();
+      deadline += FRAME_MS;
+      if (deadline <= now) deadline = now + FRAME_MS;
+      if (!this.closed) this.inputTimer = setTimeout(tick, Math.ceil(deadline - now));
+    };
+    this.inputTimer = setTimeout(tick, FRAME_MS);
   }
 
-  private async pumpAudioTrack(track: RemoteTrack): Promise<void> {
+  private async pumpAudioTrack(track: RemoteTrack, microphone: boolean): Promise<void> {
+    const measureVoicedMs = microphone && this.inputMixer && this.options.allowInterruption
+      ? microphoneActivity(this.options.provider.inputSampleRate)
+      : undefined;
     const stream = new AudioStream(track, {
       sampleRate: this.options.provider.inputSampleRate,
       numChannels: 1,
@@ -241,10 +256,17 @@ export class LiveKitAgentSession {
     try {
       while (!this.closed) {
         const { value: frame, done } = await reader.read();
-        if (done) break;
+        if (done || this.closed) break;
         if (!frame || frame.data.length === 0) continue;
         if (this.inputMixer) {
           this.inputMixer.push(track, frame.data);
+          const now = performance.now();
+          const voicedMs = measureVoicedMs?.(frame.data, now) ?? 0;
+          const yielding = now < this.yieldUntil;
+          if (voicedMs >= MIC_ONSET_MS || (yielding && voicedMs > 0)) {
+            if (!yielding) this.interruptPlayback();
+            this.yieldUntil = now + MIC_HOLD_MS;
+          }
           continue;
         }
         const pcm = Buffer.from(
@@ -324,11 +346,8 @@ export class LiveKitAgentSession {
   private cleanupResources(): Promise<void> {
     if (!this.cleanupPromise) {
       this.cleanupPromise = (async () => {
-        if (this.playbackTimer) {
-          clearInterval(this.playbackTimer);
-          this.playbackTimer = null;
-        }
-        this.interruptPlayback();
+        clearTimeout(this.inputTimer);
+        this.playout.stop();
         try {
           this.options.provider.close();
         } catch (err) {
