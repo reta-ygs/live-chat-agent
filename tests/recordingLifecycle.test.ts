@@ -1366,7 +1366,7 @@ describe('recording lifecycle', () => {
     await flush();
     await vi.advanceTimersByTimeAsync(91_000);
     await poll();
-    expect(rooms.getRoom(id)?.finishPhase).toBeUndefined();
+    expect(rooms.getRoom(id)?.finishPhase).toBe('review');
     expect((await finish(attemptId, true)).status).toBe(409);
     gate.resolve();
     await flush();
@@ -1381,6 +1381,46 @@ describe('recording lifecycle', () => {
     await poll();
     expect(stops).toEqual([]);
     expect(rooms.getRoom(id)).not.toBeNull();
+  });
+
+  it.each(['EGRESS_COMPLETE', 'EGRESS_FAILED'])('retains a late %s for storage verification', async status => {
+    const { rooms, id, admin, rows, rpc, stops, saved, finish, poll, flush } = await meeting();
+    const { attemptId } = (await rooms.startRecording(id)).recordingAttempt!;
+    vi.useFakeTimers({ toFake: ['performance'] });
+    rpc.stop = async () => { throw new Error('lost reply'); };
+    await finish(attemptId);
+    await flush();
+    await vi.advanceTimersByTimeAsync(91_000);
+    await poll();
+    expect(await renderRooms(admin)).toContain('状態を照合');
+    rows[0] = terminal(rows[0], status);
+    await poll();
+    expect(rooms.getRoom(id)?.recordingAttempt?.attemptId).toBe(attemptId);
+    expect((await finish(null)).status).toBe(409);
+    await finish(attemptId);
+    await flush();
+    expect(rooms.getRoom(id)).not.toBeNull();
+    expect(stops).toEqual(['job-0']);
+    if (status === 'EGRESS_COMPLETE') {
+      expect(saved).toHaveBeenCalledWith(rows[0].roomComposite.fileOutputs[0].filepath);
+      saved.mockResolvedValue(true);
+      await poll();
+      expect(rooms.getRoom(id)).toBeNull();
+    } else {
+      expect(rooms.getRoom(id)?.finishPhase).toBe('failed');
+      expect(saved).not.toHaveBeenCalled();
+    }
+  });
+
+  it('requires a JSON finish request and refuses cross-site submissions', async () => {
+    const { rooms, admin, id } = await meeting();
+    for (const headers of [{ 'Content-Type': 'text/plain' }, { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' }]) {
+      const res = await admin.request('/api/rooms/' + id + '/finish', {
+        method: 'POST', headers, body: JSON.stringify({ term: 1, attemptId: null }),
+      });
+      expect([403, 415]).toContain(res.status);
+      expect(rooms.getRoom(id)).not.toBeNull();
+    }
   });
 
   it('does not authorize operator clearance through a background lookup', async () => {
@@ -1457,7 +1497,7 @@ describe('recording lifecycle', () => {
     await finish(attemptId);
     await flush();
     await poll();
-    expect(rooms.getRoom(id)?.finishPhase).toBeUndefined();
+    expect(rooms.getRoom(id)?.finishPhase).toBe('review');
     expect(rooms.getRoom(id)?.recordingAttempt?.retryId).toBeTruthy();
     await finish(attemptId);
     await poll();

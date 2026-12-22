@@ -41,7 +41,7 @@ export interface CreateRoomRequest {
   autoJoinAgent?: boolean;
 }
 
-type FinishPhase = 'stopping' | 'saving' | 'missing' | 'failed';
+type FinishPhase = 'stopping' | 'saving' | 'review' | 'missing' | 'failed';
 
 interface RoomFinish {
   phase: FinishPhase;
@@ -513,7 +513,7 @@ export class RoomManager {
     const room = [...this.rooms.values()].find(r => r.recording?.attemptId === attemptId);
     const attempt = room?.recording ?? this.unresolved.get(attemptId)?.attempt;
     if (!attempt) throw new Error('Stale recording operation.');
-    if (room?.finish) throw new Error('Meeting is ending.');
+    if (room?.finish && room.finish.phase !== 'review') throw new Error('Meeting is ending.');
     const revision = attempt.revision;
     const valid = () => authorized() && attempt.revision === revision && !this.stopping && (room
       ? this.rooms.get(room.id) === room && room.recording === attempt
@@ -531,9 +531,10 @@ export class RoomManager {
     if (!valid()) throw new Error('Recording operation changed.');
     if (attempt.closed) {
       this.forgetClosed(attempt);
-      if (room && !room.finish) {
-        room.recording = undefined;
+      if (room) {
         room.activeRecording = null;
+        if (!room.finish) room.recording = undefined;
+        else if (room.finish.phase === 'review') this.reviewFinish(room, room.finish, attempt);
       }
     }
     return attempt.summary();
@@ -568,7 +569,7 @@ export class RoomManager {
       await this.deleteRoom(id);
       return;
     }
-    if (room.finish && room.finish.phase !== 'missing') return;
+    if (room.finish && !['missing', 'review'].includes(room.finish.phase)) return;
     room.finish = {
       phase: room.recording.closed ? 'saving' : 'stopping',
       authorized,
@@ -579,19 +580,25 @@ export class RoomManager {
     void this.advanceFinish(room, room.finish, room.recording);
   }
 
+  private reviewFinish(room: ManagedRoom, finish: RoomFinish, attempt: RecordingAttempt): void {
+    if (attempt.closed) {
+      finish.phase = attempt.completed ? 'missing' : 'failed';
+      room.activeRecording = null;
+      room.lastError = undefined;
+    } else {
+      finish.phase = 'review';
+      room.lastError = attempt.summary().stopState === 'rejected'
+        ? '録画停止が拒否されたため、権限を確認してください。'
+        : '録画の終了が未確認のため、状態を照合してください。';
+    }
+  }
+
   private async advanceFinish(room: ManagedRoom, finish: RoomFinish, attempt: RecordingAttempt): Promise<void> {
     const current = () => this.rooms.get(room.id) === room && room.finish === finish &&
       room.recording === attempt && !this.stopping && finish.authorized();
     const valid = () => current() && performance.now() < finish.deadline;
     if (!current() || finish.phase === 'failed' || finish.phase === 'missing') return;
-    if (!valid()) {
-      if (attempt.closed) finish.phase = attempt.completed ? 'missing' : 'failed';
-      else {
-        room.finish = undefined;
-        room.lastError = '録画の終了が未確認のため、状態を照合してください。';
-      }
-      return;
-    }
+    if (!valid()) return this.reviewFinish(room, finish, attempt);
     if (finish.busy || attempt.inFlight || !attempt.startSettled) return;
     finish.busy = true;
     try {
@@ -615,12 +622,11 @@ export class RoomManager {
       const saved = await this.recorder.isSaved(attempt.path).catch(() => false);
       if (saved && valid()) await this.deleteRoom(room.id);
     } catch {
-      if (current()) finish.phase = attempt.closed ? 'saving' : 'stopping';
+      if (valid()) finish.phase = attempt.closed ? 'saving' : 'stopping';
     } finally {
       finish.busy = false;
       if (current() && attempt.summary().stopState === 'rejected') {
-        room.finish = undefined;
-        room.lastError = '録画停止が拒否されたため、権限を確認してください。';
+        this.reviewFinish(room, finish, attempt);
       }
     }
   }
@@ -636,12 +642,8 @@ export class RoomManager {
     };
     for (const room of this.rooms.values()) {
       if (!room.recording) continue;
-      if (room.finish && !room.finish.authorized()) {
-        room.finish = undefined;
-        room.lastError = '管理サーバーの交代後に録画の状態を再確認してください。';
-        continue;
-      }
-      if (room.finish) tasks.push(this.advanceFinish(room, room.finish, room.recording));
+      if (room.finish && !room.finish.authorized()) this.reviewFinish(room, room.finish, room.recording);
+      if (room.finish && room.finish.phase !== 'review') tasks.push(this.advanceFinish(room, room.finish, room.recording));
       else if (room.recording.summary().state !== 'active') check(room.recording);
     }
     for (const { attempt } of this.unresolved.values()) check(attempt);

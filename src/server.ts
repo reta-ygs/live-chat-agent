@@ -135,6 +135,10 @@ export function createAdminApp(
   });
 
   app.post('/api/rooms/:id/finish', async (c) => {
+    if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return c.json({ error: 'JSON required.' }, 415);
+    }
+    if (c.req.header('Sec-Fetch-Site') === 'cross-site') return c.json({ error: 'Cross-site request.' }, 403);
     const term = leaderStatus.term ?? 0;
     const authorized = () => leaderStatus.isLeader() && (leaderStatus.term ?? 0) === term;
     const body = await c.req.json<{term: number; attemptId: string | null; acceptMissing?: boolean}>().catch(() => null);
@@ -587,7 +591,7 @@ const ADMIN_HTML = `<!doctype html>
               ? \`<button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/leave')">AI 退出</button>
                  <button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/mute', 'POST', {muted: \${!r.muted}})">\${r.muted ? 'ミュート解除' : 'ミュート'}</button>\`
               : \`<button onclick="doAction('/api/rooms/\${r.id}/agent/join')">AI 再参加</button>\`}
-            \${r.finishPhase ? '' : r.recordingAttempt
+            \${r.finishPhase && r.finishPhase !== 'review' ? '' : r.recordingAttempt
               ? recordingControls(r.recordingAttempt, term)
               : \`<button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'mp4'})">録画開始 (MP4)</button>
                  <button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'ogg'})">録音開始 (OGG)</button>\`}

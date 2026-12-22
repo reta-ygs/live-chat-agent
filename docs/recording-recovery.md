@@ -9,6 +9,7 @@
 
 - 90 秒以内に終了を確認できない場合は、会議室を残して操作を再開できるようにします。
   「状態を照合」で対象を確認してください。
+  期限後に終了が判明した場合も操作 ID を保持し、保存の再確認または明示的な確認を待ちます。
 - 録画が正常終了しても R2 の対象ファイルを確認できない場合は「保存を再確認」を選べます。
   ファイルの存在確認は再アップロードではありません。
 - 録画が失敗した場合や保存の確認ができない場合は、録画ジョブが終了したことを確認できた場合に限り「保存未確認のまま終了」を選べます。
@@ -48,7 +49,7 @@ HTTP 409 の場合は状態を再取得し、元の操作 ID と一致する対�
 | `POST /api/recording-attempts/{attemptId}/check` | 現在の `term` を JSON で渡します。<br>照会だけを行い、照合できた元の録画・録音を表示します。 |
 | `POST /api/recording-attempts/{attemptId}/stop` | 現在の `term` を JSON で渡します。<br>一意に照合できた ACTIVE の ID だけを停止します。<br>未送信時には `term`、明確な拒否後の再試行時には `term` と `retryId` が必要です。 |
 | `POST /api/rooms/{id}/recording/stop` | 選択した `attemptId` と最新の `term` を JSON で渡してください。<br>再試行時には `retryId` も必要です。 |
-| `POST /api/rooms/{id}/finish` | 管理画面の終了操作です。<br>最新の `term` と `attemptId`（録画なしは `null`）を指定します。<br>HTTP 202 は処理中を示し、進捗は `rooms[].finishPhase` で確認します。<br>`missing` と `failed` の場合に限り、明示的な確認後に `acceptMissing: true` で保存未確認のまま終了できます。 |
+| `POST /api/rooms/{id}/finish` | 管理画面の終了操作です。<br>最新の `term` と `attemptId`（録画なしは `null`）を `application/json` で指定します。<br>HTTP 202 は処理中を示し、進捗は `rooms[].finishPhase` で確認します。<br>`missing` と `failed` の場合に限り、明示的な確認後に `acceptMissing: true` で保存未確認のまま終了できます。 |
 | `DELETE /api/rooms/{id}` | 旧クライアント用の即時削除です。<br>保存を確認して終了するには `/finish` を使用してください。<br>部屋を削除しても録画の終了が未確認なら HTTP 202、`ok: false` と `unresolved` が返ります。 |
 
 ## 停止の拒否と結果不明
