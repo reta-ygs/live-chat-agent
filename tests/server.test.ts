@@ -40,7 +40,7 @@ describe('Admin & Public Hono servers', () => {
   });
 
   it('offers GPT-Live with OpenAI credentials and enforces audio-only room capabilities', async () => {
-    const both = { ...config, openaiApiKey: 'test-openai-key' };
+    const both = { ...config, openaiCredential: 'test-openai-key' };
     const manager = new RoomManager(both);
     const app = createAdminApp(both, manager);
     const options = await (await app.request('/api/config')).json();
@@ -70,7 +70,7 @@ describe('Admin & Public Hono servers', () => {
   });
 
   it('switches Japanese voices and restores screen controls when returning to Gemini', async () => {
-    const both = { ...config, openaiApiKey: 'test-openai-key' };
+    const both = { ...config, openaiCredential: 'test-openai-key' };
     const app = createAdminApp(both, new RoomManager(both));
     const page = await (await app.request('/')).text();
     const script = page.split('<script>')[1].split('</script>')[0];

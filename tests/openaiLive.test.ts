@@ -147,6 +147,43 @@ it('does not expose server error payloads and notifies the room once on disconne
   expect(active.session.isOpen()).toBe(false);
 });
 
+it('resolves fresh credentials for each Live join without exposing them to the admin API', async () => {
+  const config = loadConfig({
+    GEMINI_API_KEY: 'test',
+    OPENAI_IDENTITY_PROVIDER_ID: 'provider',
+    OPENAI_SERVICE_ACCOUNT_ID: 'account',
+    OPENAI_IDENTITY_TOKEN_FILE: '/identity/token',
+    LIVEKIT_URL: 'wss://example.test',
+    LIVEKIT_API_KEY: 'test',
+    LIVEKIT_API_SECRET: 'test-only',
+  });
+  const exchange = vi.fn().mockResolvedValueOnce('first-join-token').mockResolvedValueOnce('second-join-token');
+  expect(config.openaiCredential).toBeTypeOf('function');
+  config.openaiCredential = exchange;
+  const manager = new RoomManager(config);
+  const app = createAdminApp(config, manager);
+  const options = await (await app.request('/api/config')).json();
+  expect(options).toMatchObject({
+    defaultProvider: 'gemini',
+    availableProviders: ['gemini', 'gemini-duplex', 'openai', 'openai-live'],
+  });
+  const room = await manager.createRoom({ provider: 'openai-live', autoJoinAgent: false });
+  expect(exchange).not.toHaveBeenCalled();
+  for (const key of ['first-join-token', 'second-join-token']) {
+    const joining = manager.joinAgent(room.id);
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets.shift()!;
+    expect(socket.options.headers.Authorization).toBe('Bearer ' + key);
+    socket.emit('open');
+    socket.emit('message', '{"type":"session.started"}');
+    await joining;
+    expect(await (await app.request('/api/rooms')).text()).not.toContain(key);
+    await manager.leaveAgent(room.id);
+    socket.emit('message', '{"type":"session.closed"}');
+  }
+  expect(exchange).toHaveBeenCalledTimes(2);
+});
+
 it('mixes overlapping tracks on one clock, clips safely and drops stale data', () => {
   const mixer = new PcmMixer(2);
   const a = {}, b = {};
