@@ -15,6 +15,13 @@ const leaderElection = new KubernetesLeaseLeaderElection({
   },
 });
 
+const recordingPoll = setInterval(() => {
+  if (!leaderElection.isLeader()) return;
+  const term = leaderElection.term;
+  void rooms.reconcileRecordings(() => leaderElection.isLeader() && leaderElection.term === term);
+}, 3000);
+recordingPoll.unref();
+
 const adminApp = createAdminApp(config, rooms, leaderElection, process.env.RECORDING_RECOVERY_TOKEN);
 const publicApp = createPublicApp(rooms, leaderElection);
 
@@ -45,6 +52,7 @@ let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearInterval(recordingPoll);
   console.log(`[live-chat-agent] Received ${signal}, shutting down...`);
   const unresolved = await rooms.shutdown((signal) => leaderElection.stop(signal));
   adminServer.close();

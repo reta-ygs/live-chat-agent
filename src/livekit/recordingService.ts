@@ -3,6 +3,7 @@ import { RecordingAttempt } from './recordingAttempt.js';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -145,6 +146,15 @@ export class RecordingService {
       format,
       filepath: prefix + filepath,
     }, this.regional, history);
+  }
+
+  async isSaved(key: string): Promise<boolean> {
+    if (!this.s3 || !this.config.r2) return false;
+    const result = await this.s3.send(
+      new HeadObjectCommand({ Bucket: this.config.r2.bucket, Key: this.assertAllowedKey(key) }),
+      { abortSignal: AbortSignal.timeout(5000) },
+    );
+    return (result.ContentLength ?? 0) > 0;
   }
 
   async listStoredRecordings(): Promise<StoredRecording[]> {
