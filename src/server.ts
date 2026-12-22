@@ -756,7 +756,8 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
     header { padding: 14px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-    header > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    header > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #status { min-width: 0; overflow-wrap: anywhere; max-height: 30dvh; overflow: auto; }
     main { flex: 1; min-height: 0; padding: clamp(8px, 2vw, 20px); display: flex; flex-direction: column; overflow: auto; }
     .join-card { max-width: 420px; margin: 60px auto; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 24px; width: 100%; }
     input { width: 100%; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 1rem; margin: 10px 0 14px; }
