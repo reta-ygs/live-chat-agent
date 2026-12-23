@@ -278,6 +278,53 @@ it.each([
   expect(socket.sent).toHaveLength(4);
 });
 
+it('only sends peer audio after opt-in and fresh human speech, and flushes it on opt-out', async () => {
+  vi.useFakeTimers();
+  const provider = {
+    provider: 'openai-live' as const, inputSampleRate: 24000 as const, supportsVideoFrames: false,
+    connect: vi.fn(async () => {}), sendAudioPcm: vi.fn(), sendText: vi.fn(), close: vi.fn(), isOpen: () => true,
+  };
+  const agent = new LiveKitAgentSession({
+    provider, token: 'test', livekitUrl: 'wss://example.test',
+    enableScreenVision: false, screenVisionIntervalMs: 500, allowInterruption: true,
+  });
+  await agent.start();
+  function attach(identity: string) {
+    let controller!: ReadableStreamDefaultController;
+    const track = new ReadableStream({ start(c) { controller = c; } });
+    livekit.rooms[0].emit('track', Object.assign(track, { kind: 1 }), { source: 1 }, { identity });
+    return controller;
+  }
+  const peer = attach('ai-agent-room-other');
+  const human = attach('guest-test');
+  const frame = { data: new Int16Array(480).fill(1800) };
+  const checkPeer = async (expected: number) => {
+    peer.enqueue(frame);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(provider.sendAudioPcm.mock.lastCall![0].readInt16LE()).toBe(expected);
+  };
+  await checkPeer(0);
+  agent.setListening(true);
+  for (let i = 0; i < 5; i++) await checkPeer(0);
+  expect(livekit.clear).not.toHaveBeenCalled();
+  for (let i = 0; i < 4; i++) {
+    human.enqueue(frame);
+    await vi.advanceTimersByTimeAsync(20);
+  }
+  await vi.advanceTimersByTimeAsync(440);
+  await checkPeer(1800);
+  peer.enqueue(frame);
+  await vi.advanceTimersByTimeAsync(1);
+  agent.setListening(false);
+  await checkPeer(0);
+  agent.setListening(true);
+  await checkPeer(0);
+  expect(livekit.clear).toHaveBeenCalledOnce();
+  human.close();
+  peer.close();
+  await agent.stop();
+});
+
 it.each([true, false])('handles sustained microphone input with interruption=%s', async allowInterruption => {
   vi.useFakeTimers();
   const provider = {

@@ -1312,6 +1312,30 @@ describe('recording lifecycle', () => {
     expect(rooms.getRoom(id)?.finishPhase).toBe('stopping');
   });
 
+  it('keeps one recording through a model switch and stops every AI before closing', async () => {
+    const { rooms, id, stops, saved, finish, flush, config } = await meeting();
+    config.openaiCredential = 'fixture';
+    vi.spyOn(LiveKitAgentSession.prototype, 'start').mockResolvedValue(undefined);
+    const stop = vi.spyOn(LiveKitAgentSession.prototype, 'stop').mockResolvedValue(undefined);
+    const { recordingAttempt, joinUrl } = await rooms.startRecording(id);
+    const { agents } = await rooms.addAgent(id, { provider: 'gemini' });
+    await rooms.addAgent(id, { provider: 'openai-live' });
+    const switched = await rooms.joinAgent(id, agents[0].id, { provider: 'openai' });
+    expect(switched.agents.map(a => a.provider)).toEqual(['openai', 'openai-live']);
+    expect(switched.recordingAttempt?.attemptId).toBe(recordingAttempt!.attemptId);
+    expect(switched.joinUrl).toBe(joinUrl);
+    expect(stops).toEqual([]);
+    expect(stop).toHaveBeenCalledOnce();
+    saved.mockResolvedValue(true);
+    await finish(recordingAttempt!.attemptId);
+    await expect(rooms.addAgent(id, { provider: 'gemini' })).rejects.toThrow('ending');
+    await flush();
+    expect(stop).toHaveBeenCalledTimes(3);
+    expect(stops).toEqual(['job-0']);
+    expect(saved).toHaveBeenCalledOnce();
+    expect(rooms.getRoom(id)).toBeNull();
+  });
+
   it('keeps a meeting until both the exact Egress and the R2 object are confirmed', async () => {
     const { rooms, admin, id, rpc, rows, stops, saved, finish, poll, flush } = await meeting();
     const { attemptId } = (await rooms.startRecording(id)).recordingAttempt!;

@@ -17,6 +17,34 @@ Gemini Live API / OpenAI Realtime API / OpenAI Live API と低遅延で音声会
 - **録画・録音 (`src/livekit/recordingService.ts`)**:
   - LiveKit Egress (`startRoomCompositeEgress`) で Cloudflare R2 へ MP4 / OGG を直接出力
 
+## 会議室と AI 参加者
+
+「会議室を作成」で招待 URL を発行し、人間だけで会議や録画を始められます。
+「＋ AI を追加」から表示名・モデル・声・役割・追加プロンプトを選ぶと、同じ会議室に複数の AI を呼べます。
+退出済みを含めて1室4枠までで、使わなくなった枠は退出後に「一覧から削除」できます。
+AI ごとに接続・課金されるため、不要な AI はミュートではなく退出させてください。
+
+「モデル・設定変更」は選んだ AI だけを退出させ、新しいセッションで参加させます。
+ミュート状態は維持しますが、会話履歴は引き継ぎません。
+接続に失敗したときは設定を確認して再参加してください。
+他の参加者の接続・招待 URL・録画には影響しません。
+
+「他の AI の発言を聞く」は AI ごとに既定でオフです。
+オンにすると、人間のマイクから発話を検出して400ms以上の間が空いた後、最初に話した他の AI 1人の音声だけをそのモデルにも送信します。
+人間の発話から20秒以内、最長12秒で、1秒以上の無音でも打ち切ります。
+AI の音声では聞き取りを再開しません。
+発話の判定は音量によるため、スピーカーの回り込みや環境音を避けるにはヘッドセットを使ってください。
+
+設定画面でプリセット名を付けて保存すると、別の会議室でもその名前のボタンで直接 AI を呼べます。
+保存先は管理画面を開いたブラウザのローカルストレージで、別の端末やブラウザとは同期しません。
+プロンプトも保存されるので秘密情報を入力しないでください。
+同名での上書きやプリセットの削除は、参加中の AI には反映されません。
+
+管理 API では `POST /api/rooms` にタイトルだけを渡すと AI なしで作成します。
+既存クライアント向けに `autoJoinAgent: true` または `provider` 指定時は自動参加し、`autoJoinAgent: false` が優先されます。
+AI の追加は `POST /api/rooms/:id/agents`、個別操作は `POST /api/rooms/:id/agents/:agentId/:action` に JSON を送ります。
+`action` は `join`・`switch`・`leave`・`remove`・`mute`・`listen`・`vision`・`say` です。
+
 ## ローカル実行
 
 ```bash
@@ -28,7 +56,7 @@ npm run dev
 
 ### Gemini のモデルと認証
 
-管理画面で会議室ごとに Gemini Live 1（既定の `gemini`）と Gemini Live Duplex 1（`gemini-duplex`）を選べます。
+管理画面で AI 参加者ごとに Gemini Live 1（既定の `gemini`）と Gemini Live Duplex 1（`gemini-duplex`）を選べます。
 通常のモデルは `GEMINI_MODEL` で変更できます。
 Duplex は同時発話に対応し、英語に最適化されています。
 接続時間に応じて課金され、手動のテキスト指示と割り込み設定には対応しません。
@@ -41,7 +69,7 @@ Kubernetes では Workload Identity Federation の外部アカウント設定を
 
 ### GPT-Live-1.2 で日本語の会議に参加する
 
-OpenAI の認証を設定すると、管理画面で会議室ごとに「GPT-Live-1.2」を選べます。
+OpenAI の認証を設定すると、管理画面で AI 参加者ごとに「GPT-Live-1.2」を選べます。
 ローカルでは `OPENAI_API_KEY` を使用できます。
 Kubernetes では固定キーの代わりに [OpenAI Workload Identity Federation](https://developers.openai.com/api/docs/guides/workload-identity-federation/kubernetes) を利用できます。
 

@@ -30,14 +30,18 @@ import { createRealtimeProvider } from './providers/index.js';
 const RECORDING_DRAIN_MS = 12_000;
 const FINISH_TIMEOUT_MS = 90_000;
 
-export interface CreateRoomRequest {
-  title?: string;
+export interface AgentRequest {
+  listenToAgents?: boolean;
   provider?: VoiceProvider;
   voice?: string;
   mode?: BotMode;
   botName?: string;
   customPrompt?: string;
   enableScreenVision?: boolean;
+}
+
+export interface CreateRoomRequest extends AgentRequest {
+  title?: string;
   autoJoinAgent?: boolean;
 }
 
@@ -50,7 +54,19 @@ interface RoomFinish {
   busy: boolean;
 }
 
+export interface AgentSummary extends AgentSettings {
+  id: string;
+  connected: boolean;
+  joining: boolean;
+  leaving: boolean;
+  muted: boolean;
+  supportsScreenVision: boolean;
+  supportsTextInput: boolean;
+  lastError?: string;
+}
+
 export interface RoomSummary {
+  agents: AgentSummary[];
   finishPhase?: FinishPhase;
   id: string;
   roomName: string;
@@ -73,11 +89,7 @@ export interface RoomSummary {
   lastError?: string;
 }
 
-interface ManagedRoom {
-  id: string;
-  roomName: string;
-  title: string;
-  createdAt: string;
+interface AgentSettings {
   provider: VoiceProvider;
   model: string;
   voice: VoiceName;
@@ -85,10 +97,27 @@ interface ManagedRoom {
   botName: string;
   customPrompt?: string;
   enableScreenVision: boolean;
+  listenToAgents: boolean;
+}
+
+interface ManagedAgent extends AgentSettings {
+  id: string;
   agent: LiveKitAgentSession | null;
   pendingAgent: LiveKitAgentSession | null;
-  pendingJoin: Promise<RoomSummary> | null;
+  pendingJoin: Promise<void> | null;
+  stopping?: Promise<void>;
   joinCancelled: boolean;
+  muted: boolean;
+  lastError?: string;
+}
+
+interface ManagedRoom {
+  id: string;
+  roomName: string;
+  title: string;
+  createdAt: string;
+  defaults: AgentSettings;
+  agents: Map<string, ManagedAgent>;
   deleting: boolean;
   finish?: RoomFinish;
   recording?: RecordingAttempt;
@@ -152,36 +181,17 @@ export class RoomManager {
       throw new Error('LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET must be configured.');
     }
 
-    const provider =
-      req.provider && isVoiceProvider(req.provider) ? req.provider : this.config.defaultProvider;
-    if (!getProviderCredential(provider, this.config)) {
-      throw new Error(`API key for provider "${provider}" is not configured.`);
-    }
-
-    const mode: BotMode = req.mode && isBotMode(req.mode) ? req.mode : 'casual';
-    const voice = resolveVoiceForProvider(provider, req.voice, this.config);
-    const model = getModelForProvider(provider, this.config);
+    const defaults = this.agentSettings(req);
     const id = crypto.randomBytes(12).toString('base64url');
     const roomName = `meet-${id}`;
     const title = req.title?.trim() || `Meeting ${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`;
-    const botName = req.botName?.trim() || this.config.defaultBotName;
-
     const managed: ManagedRoom = {
       id,
       roomName,
       title,
       createdAt: new Date().toISOString(),
-      provider,
-      model,
-      voice,
-      mode,
-      botName,
-      customPrompt: req.customPrompt?.trim() || undefined,
-      enableScreenVision: supportsScreenVision(provider) && Boolean(req.enableScreenVision),
-      agent: null,
-      pendingAgent: null,
-      pendingJoin: null,
-      joinCancelled: false,
+      defaults,
+      agents: new Map(),
       deleting: false,
       activeRecording: null,
       recordings: [],
@@ -193,7 +203,7 @@ export class RoomManager {
 
     const startupPromise = (async (): Promise<RoomSummary> => {
       try {
-        if (req.autoJoinAgent !== false) {
+        if (req.autoJoinAgent === true || (req.autoJoinAgent === undefined && req.provider !== undefined)) {
           await this.joinAgent(id);
         }
         return this.toSummary(managed);
@@ -250,40 +260,105 @@ export class RoomManager {
     };
   }
 
-  async joinAgent(id: string): Promise<RoomSummary> {
-    const room = this.rooms.get(id);
-    if (!room || room.deleting) throw new Error('Room not found.');
-    if (room.finish) throw new Error('Meeting is ending.');
-    if (room.agent) return this.toSummary(room);
-    if (room.pendingJoin) return await room.pendingJoin;
-
-    const credential = getProviderCredential(room.provider, this.config);
-    if (!credential) {
-      throw new Error(`API key for provider "${room.provider}" is not configured.`);
+  private agentSettings(req: AgentRequest): AgentSettings {
+    if (req.provider !== undefined && !isVoiceProvider(req.provider)) throw new Error('Invalid provider.');
+    if ([req.botName, req.customPrompt, req.voice].some(v => v !== undefined && typeof v !== 'string') ||
+        [req.enableScreenVision, req.listenToAgents].some(v => v !== undefined && typeof v !== 'boolean')) {
+      throw new Error('Invalid agent settings.');
     }
+    const provider = req.provider ?? this.config.defaultProvider;
+    if (!getProviderCredential(provider, this.config)) {
+      throw new Error(`API key for provider "${provider}" is not configured.`);
+    }
+    if (req.mode !== undefined && !isBotMode(req.mode)) throw new Error('Invalid mode.');
+    const voice = resolveVoiceForProvider(provider, req.voice, this.config);
+    if (req.voice !== undefined && req.voice !== voice) throw new Error('Invalid voice.');
+    const botName = req.botName?.trim() || this.config.defaultBotName;
+    const customPrompt = req.customPrompt?.trim() || undefined;
+    if (botName.length > 80 || (customPrompt?.length ?? 0) > 12000) throw new Error('Agent settings too long.');
+    return {
+      provider, model: getModelForProvider(provider, this.config), voice,
+      mode: req.mode ?? 'casual', botName, customPrompt,
+      enableScreenVision: supportsScreenVision(provider) && req.enableScreenVision === true,
+      listenToAgents: req.listenToAgents === true,
+    };
+  }
 
-    room.joinCancelled = false;
+  private activeRoom(id: string): ManagedRoom {
+    const room = this.rooms.get(id);
+    if (!room || room.deleting || this.stopping) throw new Error('Room not found.');
+    if (room.finish) throw new Error('Meeting is ending.');
+    return room;
+  }
 
-    let joinPromise!: Promise<RoomSummary>;
-    joinPromise = this.runAgentJoin(id, room, credential).finally(() => {
-      if (room.pendingJoin === joinPromise) {
-        room.pendingJoin = null;
+  private slot(room: ManagedRoom, agentId?: string): ManagedAgent {
+    if (!agentId && room.agents.size > 1) throw new Error('Specify an agent ID.');
+    const slot = agentId ? room.agents.get(agentId) : room.agents.values().next().value;
+    if (!slot) throw new Error('Agent not found.');
+    return slot;
+  }
+
+  async addAgent(id: string, req: AgentRequest): Promise<RoomSummary> {
+    const room = this.activeRoom(id);
+    if (room.agents.size >= 4) throw new Error('AI は会議室ごとに4人までです。');
+    const slot: ManagedAgent = {
+      ...this.agentSettings(req), id: crypto.randomUUID(), agent: null, pendingAgent: null,
+      pendingJoin: null, joinCancelled: false, muted: false,
+    };
+    room.agents.set(slot.id, slot);
+    try {
+      return await this.joinAgent(id, slot.id);
+    } catch (err) {
+      room.agents.delete(slot.id);
+      throw err;
+    }
+  }
+
+  async joinAgent(id: string, agentId?: string, replacement?: AgentRequest): Promise<RoomSummary> {
+    const room = this.activeRoom(id);
+    if (!agentId && !room.agents.size) return this.addAgent(id, room.defaults);
+    const slot = this.slot(room, agentId);
+    if (slot.stopping) throw new Error('Agent is leaving.');
+    if (slot.pendingJoin) {
+      if (replacement) throw new Error('Agent is joining.');
+      await slot.pendingJoin;
+      return this.toSummary(room);
+    }
+    if (slot.agent && !replacement) return this.toSummary(room);
+    const next = replacement ? this.agentSettings(replacement) : undefined;
+    const credential = getProviderCredential(next?.provider ?? slot.provider, this.config);
+    if (!credential) throw new Error('AI provider is unavailable.');
+    slot.joinCancelled = false;
+    slot.lastError = undefined;
+    const start = async () => {
+      if (next) {
+        const previous = slot.agent;
+        slot.agent = null;
+        if (previous) await previous.stop();
+        if (slot.joinCancelled || room.deleting || room.finish) throw new Error('Agent switch cancelled.');
+        Object.assign(slot, next);
       }
-    });
-    room.pendingJoin = joinPromise;
-    return await joinPromise;
+      await this.runAgentJoin(id, room, slot, credential);
+    };
+    slot.pendingJoin = start().catch(err => {
+      if (!slot.joinCancelled) slot.lastError = err instanceof Error ? err.message : 'AI startup failed.';
+      throw err;
+    }).finally(() => { slot.pendingJoin = null; });
+    await slot.pendingJoin;
+    return this.toSummary(room);
   }
 
   private async runAgentJoin(
     id: string,
     room: ManagedRoom,
+    slot: ManagedAgent,
     credential: ProviderCredential,
-  ): Promise<RoomSummary> {
+  ): Promise<void> {
     let agentSession: LiveKitAgentSession | null = null;
     try {
       const at = new AccessToken(this.config.livekitApiKey, this.config.livekitApiSecret, {
-        identity: `ai-agent-${room.id}`,
-        name: room.botName,
+        identity: `ai-agent-${room.id}-${slot.id}`,
+        name: slot.botName,
         ttl: '6h',
       });
       at.addGrant({
@@ -298,16 +373,22 @@ export class RoomManager {
       if (this.rooms.get(id) !== room || room.deleting) {
         throw new Error('Room not found.');
       }
-      if (room.joinCancelled) {
+      if (room.finish || slot.joinCancelled) {
         throw new Error('Agent join was cancelled.');
       }
 
-      const provider = createRealtimeProvider(room.provider, {
+      const provider = createRealtimeProvider(slot.provider, {
         apiKey,
-        model: room.model,
-        voice: room.voice,
-        systemInstruction: buildSystemInstruction(room.mode, room.customPrompt),
-        speechEagerness: room.mode === 'assistant' ? 'low' : 'medium',
+        model: slot.model,
+        voice: slot.voice,
+        systemInstruction: [
+          buildSystemInstruction(slot.mode, slot.customPrompt),
+          'あなたの参加者名は「' + slot.botName + '」です。',
+          '他の AI の発言に応答するのは、人間からその発言へのコメントを求められた場合だけにしてください。',
+          '他の AI への呼びかけには応答せず、参加者が話し終わるまで待ってください。',
+          '他の AI に質問を返したり、同じ意見を繰り返したりしないでください。',
+        ].join('\n'),
+        speechEagerness: slot.mode === 'assistant' ? 'low' : 'medium',
         allowInterruption: this.config.allowInterruption,
         silenceDurationMs: this.config.silenceDurationMs,
         prefixPaddingMs: this.config.prefixPaddingMs,
@@ -320,18 +401,18 @@ export class RoomManager {
         onError: (err) => {
           if (
             this.rooms.get(id) === room &&
-            (room.agent === agentSession || room.pendingAgent === agentSession)
+            (slot.agent === agentSession || slot.pendingAgent === agentSession)
           ) {
-            room.lastError = err instanceof Error ? err.message : String(err);
+            slot.lastError = err instanceof Error ? err.message : String(err);
           }
         },
         onClose: (reason) => {
           const isCurrentRoom = this.rooms.get(id) === room;
-          if (isCurrentRoom && room.agent === agentSession) {
-            room.lastError = `AI provider closed: ${reason}`;
-            void this.leaveAgent(id).catch(() => {});
-          } else if (isCurrentRoom && room.pendingAgent === agentSession) {
-            room.lastError = `AI provider closed: ${reason}`;
+          if (isCurrentRoom && slot.agent === agentSession) {
+            slot.lastError = `AI provider closed: ${reason}`;
+            void this.leaveAgent(id, slot.id).catch(() => {});
+          } else if (isCurrentRoom && slot.pendingAgent === agentSession) {
+            slot.lastError = `AI provider closed: ${reason}`;
             void agentSession?.stop().catch(() => {});
           } else {
             void agentSession?.stop().catch(() => {});
@@ -343,24 +424,26 @@ export class RoomManager {
         livekitUrl: this.config.livekitUrl,
         token,
         provider,
-        enableScreenVision: room.enableScreenVision,
+        enableScreenVision: slot.enableScreenVision,
+        listenToAgents: slot.listenToAgents,
         allowInterruption: this.config.allowInterruption,
         screenVisionIntervalMs: this.config.screenVisionIntervalMs,
         onDisconnected: (reason) => {
           if (
             this.rooms.get(id) === room &&
-            (room.agent === agentSession || room.pendingAgent === agentSession)
+            (slot.agent === agentSession || slot.pendingAgent === agentSession)
           ) {
-            room.lastError = `LiveKit disconnected: ${reason}`;
-            if (room.agent === agentSession) {
-              room.agent = null;
+            slot.lastError = `LiveKit disconnected: ${reason}`;
+            if (slot.agent === agentSession) {
+              slot.agent = null;
             }
           }
         },
       });
 
-      room.pendingAgent = agentSession;
-      room.lastError = undefined;
+      if (slot.muted) agentSession.setMuted(true);
+      slot.pendingAgent = agentSession;
+      slot.lastError = undefined;
 
       try {
         await agentSession.start();
@@ -382,7 +465,7 @@ export class RoomManager {
         throw new Error('Room not found.');
       }
 
-      if (room.joinCancelled || room.pendingAgent !== agentSession) {
+      if (room.finish || slot.joinCancelled || slot.pendingAgent !== agentSession) {
         try {
           await agentSession.stop();
         } catch (stopErr) {
@@ -391,71 +474,78 @@ export class RoomManager {
         throw new Error('Agent join was cancelled.');
       }
 
-      room.agent = agentSession;
-      room.pendingAgent = null;
-      return this.toSummary(room);
+      slot.agent = agentSession;
+      slot.pendingAgent = null;
     } finally {
-      if (agentSession && room.pendingAgent === agentSession) {
-        room.pendingAgent = null;
+      if (agentSession && slot.pendingAgent === agentSession) {
+        slot.pendingAgent = null;
       }
     }
   }
 
-  async leaveAgent(id: string): Promise<RoomSummary> {
+  private stopAgent(slot: ManagedAgent): Promise<void> {
+    if (slot.stopping) return slot.stopping;
+    slot.joinCancelled = true;
+    const session = slot.agent ?? slot.pendingAgent;
+    slot.agent = null;
+    slot.pendingAgent = null;
+    slot.stopping = Promise.all([
+      session?.stop().catch(err => console.error('[RoomManager] Failed to stop AI:', err)),
+      slot.pendingJoin?.catch(() => {}),
+    ]).then(() => {}).finally(() => { slot.stopping = undefined; });
+    return slot.stopping;
+  }
+
+  private async stopAgents(room: ManagedRoom): Promise<void> {
+    await Promise.all(Array.from(room.agents.values(), slot => this.stopAgent(slot)));
+  }
+
+  async leaveAgent(id: string, agentId?: string, remove = false): Promise<RoomSummary> {
     const room = this.rooms.get(id);
     if (!room) throw new Error('Room not found.');
-    room.joinCancelled = true;
-    const agent = room.agent;
-    room.agent = null;
-    const pendingAgent = room.pendingAgent;
-    room.pendingAgent = null;
-    const pendingJoin = room.pendingJoin;
-
-    if (agent) {
-      try {
-        await agent.stop();
-      } catch (err) {
-        console.error('[RoomManager] Failed to stop active agent:', err);
-      }
-    }
-    if (pendingAgent && pendingAgent !== agent) {
-      try {
-        await pendingAgent.stop();
-      } catch (err) {
-        console.error('[RoomManager] Failed to stop pending agent:', err);
-      }
-    }
-    if (pendingJoin) {
-      await pendingJoin.catch(() => {});
-    }
+    if (!agentId && !room.agents.size) return this.toSummary(room);
+    const slot = this.slot(room, agentId);
+    await this.stopAgent(slot);
+    if (remove) room.agents.delete(slot.id);
     return this.toSummary(room);
   }
 
-  setMuted(id: string, muted: boolean): RoomSummary {
-    const room = this.rooms.get(id);
-    if (!room?.agent) throw new Error('AI agent is not active in this room.');
-    room.agent.setMuted(muted);
+  setMuted(id: string, muted: boolean, agentId?: string): RoomSummary {
+    const room = this.activeRoom(id);
+    const slot = this.slot(room, agentId);
+    if (!slot.agent) throw new Error('AI agent is not active in this room.');
+    slot.agent.setMuted(muted);
+    slot.muted = muted;
     return this.toSummary(room);
   }
 
-  setScreenVision(id: string, enabled: boolean): RoomSummary {
-    const room = this.rooms.get(id);
-    if (!room) throw new Error('Room not found.');
-    if (enabled && !supportsScreenVision(room.provider)) {
-      throw new Error('Provider does not support video frames.');
-    }
-    room.agent?.setScreenVision(enabled);
-    room.enableScreenVision = enabled;
+  setListening(id: string, agentId: string, enabled: boolean): RoomSummary {
+    const room = this.activeRoom(id);
+    const slot = this.slot(room, agentId);
+    if (slot.pendingJoin || slot.stopping) throw new Error('Agent is busy.');
+    slot.agent?.setListening(enabled);
+    slot.listenToAgents = enabled;
     return this.toSummary(room);
   }
 
-  sendText(id: string, text: string): void {
-    const room = this.rooms.get(id);
-    if (!room?.agent) throw new Error('AI agent is not active in this room.');
-    if (!supportsTextInput(room.provider)) throw new Error('Provider does not support text input.');
+  setScreenVision(id: string, enabled: boolean, agentId?: string): RoomSummary {
+    const room = this.activeRoom(id);
+    const slot = !agentId && !room.agents.size ? undefined : this.slot(room, agentId);
+    const settings = slot ?? room.defaults;
+    if (enabled && !supportsScreenVision(settings.provider)) throw new Error('Provider does not support video frames.');
+    if (slot?.pendingJoin || slot?.stopping) throw new Error('Agent is busy.');
+    slot?.agent?.setScreenVision(enabled);
+    settings.enableScreenVision = enabled;
+    return this.toSummary(room);
+  }
+
+  sendText(id: string, text: string, agentId?: string): void {
+    const slot = this.slot(this.activeRoom(id), agentId);
+    if (!slot.agent) throw new Error('AI agent is not active in this room.');
+    if (!supportsTextInput(slot.provider)) throw new Error('Provider does not support text input.');
     const trimmed = text.trim();
     if (!trimmed) throw new Error('Text cannot be empty.');
-    room.agent.sendText(trimmed);
+    slot.agent.sendText(trimmed);
   }
 
   async startRecording(
@@ -613,7 +703,7 @@ export class RoomManager {
       }
       if (!valid() || !attempt.closed) return;
       room.activeRecording = null;
-      if (room.agent || room.pendingJoin) await this.leaveAgent(room.id);
+      await this.stopAgents(room);
       if (!valid()) return;
       if (!attempt.completed) {
         finish.phase = 'failed';
@@ -725,7 +815,6 @@ export class RoomManager {
     const room = this.rooms.get(id);
     if (!room) return this.unresolvedSummary(this.deletionByRoom.get(id));
     room.deleting = true;
-    room.joinCancelled = true;
     if (this.rooms.get(id) === room) {
       this.rooms.delete(id);
     }
@@ -734,29 +823,7 @@ export class RoomManager {
     const attemptId = this.deletionByRoom.get(id);
     const deletePromise = (async () => {
       const recording = detached && this.retireRecording(detached);
-      const agent = room.agent;
-      room.agent = null;
-      const pendingAgent = room.pendingAgent;
-      room.pendingAgent = null;
-      const pendingJoin = room.pendingJoin;
-
-      if (agent) {
-        try {
-          await agent.stop();
-        } catch (err) {
-          console.error('[RoomManager] Failed to stop active agent during room deletion:', err);
-        }
-      }
-      if (pendingAgent && pendingAgent !== agent) {
-        try {
-          await pendingAgent.stop();
-        } catch (err) {
-          console.error('[RoomManager] Failed to stop pending agent during room deletion:', err);
-        }
-      }
-      if (pendingJoin) {
-        await pendingJoin.catch(() => {});
-      }
+      await this.stopAgents(room);
       await recording;
     })();
 
@@ -821,27 +888,37 @@ export class RoomManager {
   }
 
   private toSummary(room: ManagedRoom): RoomSummary {
+    const agents: AgentSummary[] = Array.from(room.agents.values(), slot => ({
+      id: slot.id, provider: slot.provider, model: slot.model, voice: slot.voice, mode: slot.mode,
+      botName: slot.botName, customPrompt: slot.customPrompt, listenToAgents: slot.listenToAgents,
+      connected: !!slot.agent, joining: !!slot.pendingJoin, leaving: !!slot.stopping,
+      muted: slot.muted, enableScreenVision: slot.enableScreenVision, lastError: slot.lastError,
+      supportsScreenVision: supportsScreenVision(slot.provider),
+      supportsTextInput: supportsTextInput(slot.provider),
+    }));
+    const first = agents[0] ?? room.defaults;
     return {
+      agents,
       id: room.id,
       roomName: room.roomName,
       title: room.title,
       joinUrl: `${this.config.publicBaseUrl}/r/${room.id}`,
       createdAt: room.createdAt,
-      provider: room.provider,
-      model: room.model,
-      voice: room.voice,
-      mode: room.mode,
-      botName: room.botName,
-      agentConnected: room.agent !== null,
-      muted: room.agent?.isMuted() ?? false,
-      screenVisionEnabled: room.agent?.isScreenVisionEnabled() ?? room.enableScreenVision,
-      supportsScreenVision: supportsScreenVision(room.provider),
-      supportsTextInput: supportsTextInput(room.provider),
+      provider: first.provider,
+      model: first.model,
+      voice: first.voice,
+      mode: first.mode,
+      botName: first.botName,
+      agentConnected: agents.some(agent => agent.connected),
+      muted: agents[0]?.muted ?? false,
+      screenVisionEnabled: first.enableScreenVision,
+      supportsScreenVision: supportsScreenVision(first.provider),
+      supportsTextInput: supportsTextInput(first.provider),
       activeRecording: room.activeRecording ?? undefined,
       finishPhase: room.finish?.phase,
       recordingAttempt: room.recording?.summary(),
       recordings: room.recordings,
-      lastError: room.lastError,
+      lastError: room.lastError ?? (agents.length === 1 ? agents[0].lastError : undefined),
     };
   }
 }
