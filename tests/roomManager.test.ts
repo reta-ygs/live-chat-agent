@@ -167,7 +167,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
     const failedRes = await adminApp.request('/api/rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Weekly sync' }),
+      body: JSON.stringify({ title: 'Weekly sync', autoJoinAgent: true }),
     });
 
     expect(failedRes.status).toBe(400);
@@ -195,7 +195,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
     const retryRes = await adminApp.request('/api/rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Weekly sync' }),
+      body: JSON.stringify({ title: 'Weekly sync', autoJoinAgent: true }),
     });
 
     expect(retryRes.status).toBe(201);
@@ -215,7 +215,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
     vi.spyOn(rooms, 'joinAgent').mockRejectedValueOnce(new Error('Agent startup failed'));
     vi.spyOn(rooms, 'deleteRoom').mockRejectedValueOnce(new Error('Secondary rollback failure'));
 
-    await expect(rooms.createRoom({ title: 'Rollback Resilience' })).rejects.toThrow(
+    await expect(rooms.createRoom({ autoJoinAgent: true, title: 'Rollback Resilience' })).rejects.toThrow(
       'Agent startup failed',
     );
     expect(rooms.listRooms()).toEqual([]);
@@ -234,7 +234,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
       return geminiSession;
     });
 
-    await expect(rooms.createRoom({ title: 'LiveKit Failure' })).rejects.toThrow(
+    await expect(rooms.createRoom({ autoJoinAgent: true, title: 'LiveKit Failure' })).rejects.toThrow(
       'LiveKit connection refused',
     );
 
@@ -263,7 +263,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
       return geminiSession;
     });
 
-    await expect(rooms.createRoom({ title: 'Publish Failure' })).rejects.toThrow(
+    await expect(rooms.createRoom({ autoJoinAgent: true, title: 'Publish Failure' })).rejects.toThrow(
       'Failed to publish AI voice track',
     );
 
@@ -296,7 +296,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
         }),
     );
 
-    const createPromise = rooms.createRoom({ title: 'In-flight shutdown' });
+    const createPromise = rooms.createRoom({ autoJoinAgent: true, title: 'In-flight shutdown' });
 
     await vi.waitFor(() => {
       expect(mockState.liveConnect).toHaveBeenCalledTimes(1);
@@ -347,7 +347,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
           }),
       );
 
-      const createPromise = rooms.createRoom({ title: 'Stalled Gemini' });
+      const createPromise = rooms.createRoom({ autoJoinAgent: true, title: 'Stalled Gemini' });
       const createRejection = expect(createPromise).rejects.toThrow(/Gemini Live timed out/);
 
       await vi.waitFor(() => {
@@ -480,7 +480,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
 
     const firstSession = createMockGeminiSession();
     mockState.liveConnect.mockResolvedValueOnce(firstSession);
-    const created = await rooms.createRoom({ title: 'Delete Race' });
+    const created = await rooms.createRoom({ autoJoinAgent: true, title: 'Delete Race' });
 
     let resolveDisconnect!: () => void;
     mockState.createdRooms[0].disconnect.mockImplementationOnce(

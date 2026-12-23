@@ -24,6 +24,10 @@ export class PcmMixer {
     this.queues.delete(track);
   }
 
+  get hasInput(): boolean {
+    return this.queues.size > 0;
+  }
+
   mix(): Buffer {
     this.sum.fill(0);
     for (const [track, samples] of this.queues) {

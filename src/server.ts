@@ -10,7 +10,7 @@ import {
   supportsScreenVision,
   type AppConfig,
 } from './config.js';
-import type { CreateRoomRequest, RoomManager } from './roomManager.js';
+import type { AgentRequest, CreateRoomRequest, RoomManager } from './roomManager.js';
 import type { LeaderStatus } from './leaderElection.js';
 
 const ALWAYS_LEADER: LeaderStatus = {
@@ -120,12 +120,12 @@ export function createAdminApp(
   });
 
   app.post('/api/rooms', async (c) => {
-    let body: CreateRoomRequest;
-    try {
-      body = await c.req.json<CreateRoomRequest>();
-    } catch {
-      body = {};
+    if (c.req.header('Sec-Fetch-Site') === 'cross-site') return c.json({ error: 'Cross-site request.' }, 403);
+    if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return c.json({ error: 'JSON required.' }, 415);
     }
+    const body = await c.req.json<CreateRoomRequest>().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Invalid room request.' }, 400);
     try {
       const created = await rooms.createRoom(body);
       return c.json(created, 201);
@@ -159,6 +159,57 @@ export function createAdminApp(
     const unresolved = await rooms.deleteRoom(c.req.param('id'));
     if (unresolved) return c.json({ok:false, error:'Room removed. Recording cleanup unconfirmed.', unresolved},202);
     return c.json({ ok: true });
+  });
+
+  app.use('/api/rooms/*', async (c, next) => {
+    if (c.req.header('Sec-Fetch-Site') === 'cross-site') return c.json({ error: 'Cross-site request.' }, 403);
+    if (!c.req.path.split('/').includes('agents')) return next();
+    if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return c.json({ error: 'JSON required.' }, 415);
+    }
+    await next();
+  });
+
+  app.post('/api/rooms/:id/agents', async (c) => {
+    try {
+      const settings = await c.req.json<AgentRequest>();
+      if (!settings?.provider) throw new Error('Provider required.');
+      return c.json(await rooms.addAgent(c.req.param('id'), settings), 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Agent startup failed.' }, 400);
+    }
+  });
+
+  app.post('/api/rooms/:id/agents/:agentId/:action', async (c) => {
+    const { id, agentId, action } = c.req.param();
+    try {
+      const body = await c.req.json<AgentRequest & { enabled?: boolean; muted?: boolean; text?: string }>();
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid request.');
+      switch (action) {
+        case 'join': return c.json(await rooms.joinAgent(id, agentId));
+        case 'switch':
+          if (!body.provider) throw new Error('Provider required.');
+          return c.json(await rooms.joinAgent(id, agentId, body));
+        case 'leave':
+        case 'remove': return c.json(await rooms.leaveAgent(id, agentId, action === 'remove'));
+        case 'mute':
+          if (typeof body.muted !== 'boolean') throw new Error('Muted flag required.');
+          return c.json(rooms.setMuted(id, body.muted, agentId));
+        case 'listen':
+        case 'vision':
+          if (typeof body.enabled !== 'boolean') throw new Error('Enabled flag required.');
+          return c.json(action === 'listen'
+            ? rooms.setListening(id, agentId, body.enabled)
+            : rooms.setScreenVision(id, body.enabled, agentId));
+        case 'say':
+          if (typeof body.text !== 'string') throw new Error('Text required.');
+          rooms.sendText(id, body.text, agentId);
+          return c.json({ ok: true });
+        default: return c.notFound();
+      }
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Agent action failed.' }, 400);
+    }
   });
 
   app.post('/api/rooms/:id/agent/join', async (c) => {
@@ -386,6 +437,13 @@ const ADMIN_HTML = `<!doctype html>
     .url-box { display: flex; gap: 8px; align-items: center; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin: 10px 0; font-family: ui-monospace, monospace; font-size: 0.86rem; word-break: break-all; }
     .url-box a { color: var(--accent); flex: 1; text-decoration: none; }
     .error { color: #ff8080; font-size: 0.88rem; margin-top: 8px; }
+    dialog { width: min(560px, 94vw); max-height: 90dvh; border: 1px solid var(--border); background: var(--card); color: var(--fg); padding: 20px; border-radius: 14px; }
+    dialog::backdrop { background: #000a; }
+    .agents, .presets { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
+    .agent { background: var(--bg); padding: 12px; margin-bottom: 12px; border-radius: 10px; overflow-wrap: anywhere; }
+    .hint { margin: 8px 0; color: var(--muted); font-size: .85rem; }
+    dialog .row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #agentError { margin-bottom: 12px; }
     .rec-list { margin-top: 10px; font-size: 0.82rem; color: var(--muted); }
   </style>
 </head>
@@ -394,38 +452,65 @@ const ADMIN_HTML = `<!doctype html>
 
   <div class="card">
     <h2>新しい会議室を作成</h2>
+    <label for="title">会議タイトル（任意）</label>
+    <input id="title" type="text" placeholder="例: 設計ブレスト" />
+    <button id="createBtn">会議室を作成</button>
+    <div id="error" class="error" role="alert"></div>
+  </div>
+
+  <dialog id="agentDialog" aria-labelledby="agentHeading">
+    <h2 id="agentHeading">AI を追加</h2>
+    <p id="agentRoom"></p>
+    <label for="presetList">プリセット</label>
+    <select id="presetList"></select>
     <div class="row">
       <div>
-        <label for="title">会議タイトル（任意）</label>
-        <input id="title" type="text" placeholder="例: 設計ブレスト" />
+        <label for="botName">AI 表示名</label>
+        <input id="botName" type="text" maxlength="80" />
       </div>
       <div>
-        <label for="botName">AI 表示名</label>
-        <input id="botName" type="text" />
+        <label for="provider">モデル</label>
+        <select id="provider"></select>
       </div>
     </div>
     <div class="row">
-      <div>
-        <label for="provider">AI プロバイダ</label>
-        <select id="provider"></select>
-      </div>
       <div>
         <label for="voice">声</label>
         <select id="voice"></select>
       </div>
+      <div>
+        <label for="mode">モード</label>
+        <select id="mode"></select>
+      </div>
     </div>
-    <label for="mode">モード</label>
-    <select id="mode"></select>
     <label for="customPrompt">追加プロンプト・テーマ（任意）</label>
-    <textarea id="customPrompt" rows="2"></textarea>
+    <textarea id="customPrompt" maxlength="12000" rows="3"></textarea>
     <label id="screenVisionLabel" class="checkbox">
-      <input id="screenVision" type="checkbox" checked />
+      <input id="screenVision" type="checkbox" />
       画面共有の読み取りを有効にする（Gemini Live）
     </label>
-    <p id="liveNotice" hidden>AI の参加中はミュートしても時間課金が続きます。<br>要約などを別モデルに依頼すると追加料金がかかります。</p>
-    <button id="createBtn">会議室を作成して AI を参加させる</button>
-    <div id="error" class="error"></div>
-  </div>
+    <label class="checkbox">
+      <input id="listenToAgents" type="checkbox" />
+      他の AI の発言を聞く（人間の発話後に1回だけ）
+    </label>
+    <p class="hint">他の AI の音声も選択したモデルに送信します。<br>オンでも最初の1人の発話だけを最長12秒間聞きます。</p>
+    <p id="liveNotice" hidden>ミュート中も接続時間に応じて課金されます。<br>バックエンドへの依頼には追加料金がかかることがあります。</p>
+    <div class="presets">
+      <label for="presetName">プリセット名</label>
+      <input id="presetName" maxlength="80" placeholder="例: 司会ちゃん" />
+      <div class="actions">
+        <button id="savePreset" class="secondary">この設定を保存</button>
+        <button id="deletePreset" class="secondary">プリセットを削除</button>
+      </div>
+      <p class="hint">追加プロンプトも含めてこのブラウザだけに保存します。<br>秘密情報は入力しないでください。</p>
+      <div id="presetStatus" role="status"></div>
+    </div>
+    <div id="agentError" class="error" role="alert"></div>
+    <div class="actions">
+      <button id="submitAgent">参加させる</button>
+      <button id="cancelAgent" class="secondary">閉じる</button>
+    </div>
+  </dialog>
 
   <div id="roomRefreshError" class="error" role="status"></div>
   <div id="pendingRecordings"></div>
@@ -455,7 +540,7 @@ const ADMIN_HTML = `<!doctype html>
       const voices = cfg.voices[p] || [];
       $('screenVision').disabled = !cfg.screenVisionProviders.includes(p);
       $('screenVisionLabel').hidden = $('screenVision').disabled;
-      $('liveNotice').hidden = p !== 'openai-live';
+      $('liveNotice').hidden = p !== 'openai-live' && p !== 'gemini-duplex';
       $('customPrompt').placeholder = $('screenVision').disabled
         ? '例: 議論の最後に決定事項をまとめてください'
         : '例: 画面共有のアーキテクチャ図を見ながら議論してください';
@@ -499,6 +584,66 @@ const ADMIN_HTML = `<!doctype html>
         throw new Error(data.attemptId ? message + ' 操作 ID　' + data.attemptId : message);
       }
       return data;
+    }
+
+    const presetKey = 'meeting-agent-presets-v1';
+    let presets = [];
+    let presetVersion = 0;
+    try {
+      const stored = JSON.parse(localStorage.getItem(presetKey) || '[]');
+      if (Array.isArray(stored)) presets = stored.filter(p => typeof p?.name === 'string' && p.settings?.provider);
+    } catch {}
+    let currentRooms = [];
+    let editing = null;
+    const adding = new Set();
+
+    function escapeText(value) {
+      return String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+    }
+
+    function agentControls(r, a) {
+      const path = '/api/rooms/' + r.id + '/agents/' + a.id + '/';
+      const state = a.leaving ? '退出中' : a.joining ? '接続中' : !a.connected ? '退出済み' : a.muted ? 'ミュート中' : '参加中';
+      const button = (label, action, body = '{}') =>
+        \`<button class="secondary" onclick="doAction('\${path}\${action}', 'POST', \${body})">\${label}</button>\`;
+      const actions = [];
+      if (!a.leaving && (a.connected || a.joining)) {
+        actions.push(button(a.joining ? '接続を中止' : '退出', 'leave'));
+      }
+      if (!a.leaving && !r.finishPhase) {
+        if (a.connected) {
+          actions.push(button(a.muted ? 'ミュート解除' : 'ミュート', 'mute', '{muted:' + !a.muted + '}'));
+          if (a.supportsTextInput) actions.push(\`<button class="secondary" onclick="sendSay('\${path}')">テキストで指示</button>\`);
+        }
+        if (!a.joining) {
+          if (!a.connected) actions.push(button('再参加', 'join'));
+          actions.push(\`<button class="secondary" onclick="editAgent('\${r.id}','\${a.id}')">モデル・設定変更</button>\`);
+          actions.push(button('AI の声: ' + (a.listenToAgents ? '聞く' : '聞かない'), 'listen', '{enabled:' + !a.listenToAgents + '}'));
+          if (a.supportsScreenVision) actions.push(button('画面読取: ' + (a.enableScreenVision ? 'ON' : 'OFF'), 'vision', '{enabled:' + !a.enableScreenVision + '}'));
+          if (!a.connected) actions.push(button('一覧から削除', 'remove'));
+        }
+      }
+      return \`<div class="agent">
+        <strong>\${escapeText(a.botName)}</strong> <span class="badge \${a.connected ? 'ok' : ''}">\${state}</span>
+        <div class="hint">\${escapeText(a.model)} ・ \${escapeText(a.voice)} ・ \${escapeText(cfg.modes?.find(m => m.id === a.mode)?.label || a.mode)}</div>
+        <div class="actions">\${actions.join('')}</div>
+        \${a.lastError ? '<div class="error">' + escapeText(a.lastError) + '</div>' : ''}
+      </div>\`;
+    }
+
+    function agentList(r) {
+      const agents = r.agents || [];
+      const canAdd = !r.finishPhase && agents.length < 4 && !adding.has(r.id);
+      return \`<section class="agents">
+        <h2>AI 参加者（\${agents.filter(a => a.connected).length}人参加中）</h2>
+        \${agents.map(a => agentControls(r, a)).join('')}
+        \${canAdd ? \`<div class="actions">
+          <button onclick="editAgent('\${r.id}')">＋ AI を追加</button>
+          \${presets.map((p, i) => \`<button class="secondary" onclick="invitePreset('\${r.id}',\${i},\${presetVersion})">＋ \${escapeText(p.name)}\${p.settings.listenToAgents ? '（AI の声も聞く）' : ''}</button>\`).join('')}
+        </div>\` : ''}
+        \${!r.finishPhase ? '<div class="hint">1室につき4人まで。<br>AI ごとに料金が発生し、時間課金のモデルではミュート中も課金されます。</div>' : ''}
+      </section>\`;
     }
 
     function recordingControls(a, term) {
@@ -565,6 +710,7 @@ const ADMIN_HTML = `<!doctype html>
     }
 
     function renderRooms({ rooms, unresolved, term }) {
+      currentRooms = rooms;
       $('pendingRecordings').innerHTML = unresolved.length
         ? '<div class="card"><h2>削除後の録画・録音（未確認）</h2>' + unresolved.map(a => recordingControls(a, term)).join('') + '</div>'
         : '';
@@ -576,9 +722,8 @@ const ADMIN_HTML = `<!doctype html>
       el.innerHTML = rooms.map((r) => \`
         <div class="card">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <strong>\${r.title}</strong>
+            <strong>\${escapeText(r.title)}</strong>
             <div class="actions">
-              <span class="badge \${r.agentConnected ? 'ok' : ''}">\${r.agentConnected ? 'AI 参加中 (' + r.provider + ')' : 'AI 待機'}</span>
               \${r.activeRecording && r.recordingAttempt?.state === 'active' ? '<span class="badge rec">REC (' + r.activeRecording.format.toUpperCase() + ')</span>' : ''}
             </div>
           </div>
@@ -587,23 +732,15 @@ const ADMIN_HTML = `<!doctype html>
             <button class="secondary" onclick="navigator.clipboard.writeText('\${r.joinUrl}')">URL コピー</button>
           </div>
           <div class="actions">
-            \${r.finishPhase && !r.agentConnected ? '' : r.agentConnected
-              ? \`<button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/leave')">AI 退出</button>
-                 <button class="secondary" onclick="doAction('/api/rooms/\${r.id}/agent/mute', 'POST', {muted: \${!r.muted}})">\${r.muted ? 'ミュート解除' : 'ミュート'}</button>\`
-              : \`<button onclick="doAction('/api/rooms/\${r.id}/agent/join')">AI 再参加</button>\`}
             \${r.finishPhase && r.finishPhase !== 'review' ? '' : r.recordingAttempt
               ? recordingControls(r.recordingAttempt, term)
               : \`<button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'mp4'})">録画開始 (MP4)</button>
                  <button class="secondary" \${cfg.recordingConfigured ? '' : 'disabled'} onclick="doAction('/api/rooms/\${r.id}/recording/start', 'POST', {format:'ogg'})">録音開始 (OGG)</button>\`}
             \${finishControls(r, term)}
           </div>
-          \${r.agentConnected && r.supportsTextInput ? \`
-          <div class="actions" style="margin-top:10px;">
-            <input id="say-\${r.id}" type="text" placeholder="AI にテキストで指示（例: 今の議論を要約して）" style="flex:1; margin:0;" />
-            <button onclick="sendSay('\${r.id}')">送信</button>
-          </div>\` : ''}
+          \${agentList(r)}
           \${r.recordings.length ? '<div class="rec-list">保存先: ' + r.recordings.map((rec) => \`<div>[\${rec.status}] \${rec.filepath}</div>\`).join('') + '</div>' : ''}
-          \${r.lastError ? '<div class="error">' + r.lastError + '</div>' : ''}
+          \${r.lastError && !r.agents?.some(a => a.lastError === r.lastError) ? '<div class="error">' + escapeText(r.lastError) + '</div>' : ''}
         </div>
       \`).join('');
     }
@@ -623,28 +760,135 @@ const ADMIN_HTML = `<!doctype html>
       return window.doAction('/api/rooms/' + id + '/finish', 'POST', {term, attemptId, acceptMissing});
     };
 
-    window.sendSay = async (id) => {
-      const input = $('say-' + id);
-      const text = input.value.trim();
-      if (!text) return;
-      await window.doAction('/api/rooms/' + id + '/agent/say', 'POST', { text });
-      input.value = '';
+    window.sendSay = async (path) => {
+      const text = prompt('この AI に伝える指示を入力してください。')?.trim();
+      if (text) await window.doAction(path + 'say', 'POST', {text});
     };
 
+    function readSettings() {
+      return {
+        botName: $('botName').value.trim(),
+        provider: $('provider').value,
+        voice: $('voice').value,
+        mode: $('mode').value,
+        customPrompt: $('customPrompt').value,
+        enableScreenVision: !$('screenVision').disabled && $('screenVision').checked,
+        listenToAgents: $('listenToAgents').checked,
+      };
+    }
+
+    function fillSettings(settings) {
+      $('provider').value = settings?.provider ?? cfg.defaultProvider;
+      populateVoices();
+      $('botName').value = settings?.botName || cfg.defaultBotName;
+      $('mode').value = settings?.mode || 'casual';
+      if (settings?.voice) $('voice').value = settings.voice;
+      $('screenVision').checked = settings?.enableScreenVision === true;
+      $('listenToAgents').checked = settings?.listenToAgents === true;
+      $('customPrompt').value = settings?.customPrompt || '';
+    }
+
+    function updatePresets(index = -1) {
+      $('presetList').innerHTML = '<option value="-1">指定なし</option>' +
+        presets.map((p, i) => '<option value="' + i + '">' + escapeText(p.name) + '</option>').join('');
+      $('presetList').value = String(index);
+      $('deletePreset').disabled = index < 0;
+      $('presetName').value = presets[index]?.name || '';
+    }
+
+    window.editAgent = (roomId, agentId) => {
+      const room = currentRooms.find(r => r.id === roomId);
+      const agent = room?.agents?.find(a => a.id === agentId);
+      if (!room || (agentId && !agent)) return;
+      editing = {roomId, agentId};
+      $('agentError').textContent = '';
+      $('presetStatus').textContent = '';
+      $('submitAgent').disabled = adding.has(roomId);
+      $('agentHeading').textContent = agent ? 'AI のモデル・設定を変更' : 'AI を追加';
+      $('agentRoom').textContent = room.title + (agent ? ' ／ この AI は新しいセッションで参加し、会話履歴は引き継ぎません。' : '');
+      $('submitAgent').textContent = agent ? '変更して参加' : '参加させる';
+      fillSettings(agent);
+      updatePresets();
+      $('agentDialog').showModal();
+    };
+
+    $('presetList').addEventListener('change', () => {
+      const index = Number($('presetList').value);
+      updatePresets(index);
+      fillSettings(presets[index]?.settings);
+      $('agentError').textContent = '';
+    });
+
+    function storePresets(next, selected) {
+      try {
+        localStorage.setItem(presetKey, JSON.stringify(next));
+        presets = next;
+        presetVersion++;
+        updatePresets(selected);
+        $('presetStatus').textContent = selected < 0 ? '削除しました。' : '保存しました。';
+        $('agentError').textContent = '';
+        void refreshRooms();
+      } catch {
+        $('agentError').textContent = 'このブラウザにプリセットを保存できませんでした。';
+      }
+    }
+
+    $('savePreset').addEventListener('click', () => {
+      const name = $('presetName').value.trim();
+      if (!name) {
+        $('agentError').textContent = 'プリセット名を入力してください。';
+        return;
+      }
+      const next = presets.slice();
+      let index = next.findIndex(p => p.name === name);
+      if (index >= 0 && !confirm('同名のプリセットを上書きしますか？')) return;
+      if (index < 0) index = next.length;
+      next[index] = {name, settings: readSettings()};
+      storePresets(next, index);
+    });
+
+    $('deletePreset').addEventListener('click', () => {
+      const index = Number($('presetList').value);
+      if (presets[index] && confirm('このプリセットを削除しますか？')) {
+        storePresets(presets.filter((_, i) => i !== index), -1);
+      }
+    });
+
+    async function invite(roomId, agentId, settings, dialog) {
+      if (adding.has(roomId)) return;
+      adding.add(roomId);
+      const editor = editing;
+      const currentDialog = () => dialog && editing === editor && $('agentDialog').open;
+      $(dialog ? 'agentError' : 'error').textContent = '';
+      if (dialog) $('submitAgent').disabled = true;
+      try {
+        const path = '/api/rooms/' + roomId + '/agents' + (agentId ? '/' + agentId + '/switch' : '');
+        await api(path, 'POST', settings);
+        if (currentDialog()) $('agentDialog').close();
+      } catch (e) {
+        $(currentDialog() ? 'agentError' : 'error').textContent = e.message;
+      } finally {
+        adding.delete(roomId);
+        if (editing?.roomId === roomId) $('submitAgent').disabled = false;
+        await refreshRooms(true);
+      }
+    }
+
+    window.invitePreset = (roomId, i, version) => {
+      if (version !== presetVersion || !presets[i]) {
+        $('error').textContent = 'プリセットが変更されたため、一覧を更新して選び直してください。';
+        return refreshRooms();
+      }
+      return invite(roomId, null, presets[i].settings, false);
+    };
+    $('submitAgent').addEventListener('click', () => invite(editing.roomId, editing.agentId, readSettings(), true));
+    $('cancelAgent').addEventListener('click', () => $('agentDialog').close());
     $('provider').addEventListener('change', populateVoices);
     $('createBtn').addEventListener('click', async () => {
       $('error').textContent = '';
       $('createBtn').disabled = true;
       try {
-        await api('/api/rooms', 'POST', {
-          title: $('title').value,
-          botName: $('botName').value,
-          provider: $('provider').value,
-          voice: $('voice').value,
-          mode: $('mode').value,
-          customPrompt: $('customPrompt').value,
-          enableScreenVision: !$('screenVision').disabled && $('screenVision').checked,
-        });
+        await api('/api/rooms', 'POST', { title: $('title').value, autoJoinAgent: false });
         $('title').value = '';
         await refreshRooms(true);
       } catch (e) {

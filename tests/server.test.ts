@@ -71,27 +71,38 @@ describe('Admin & Public Hono servers', () => {
 
   it('switches Japanese voices and restores screen controls when returning to Gemini', async () => {
     const both = { ...config, openaiCredential: 'test-openai-key' };
-    const app = createAdminApp(both, new RoomManager(both));
+    const manager = new RoomManager(both);
+    const room = await manager.createRoom({ title: 'AI test' });
+    const app = createAdminApp(both, manager);
     const page = await (await app.request('/')).text();
     const script = page.split('<script>')[1].split('</script>')[0];
     const makeElement = () => ({
       value: '', checked: true, hidden: false, disabled: false, innerHTML: '',
-      addEventListener: vi.fn(),
+      addEventListener: vi.fn(), showModal: vi.fn(), close: vi.fn(),
     });
     const elements: Record<string, ReturnType<typeof makeElement>> = {};
-    let payload: unknown;
+    const payloads: unknown[] = [];
+    const window = {} as { editAgent: (id: string) => void; invitePreset: (id: string, index: number, version: number) => Promise<void> };
+    const storage = new Map<string, string>();
+    let failRefresh = false;
     await runInNewContext(script.slice(0, script.lastIndexOf('setInterval(')), {
       document: { getElementById: (id: string) => elements[id] ??= makeElement() },
-      window: {},
+      window,
+      confirm: () => true,
+      localStorage: { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) },
       fetch: (path: string, options: RequestInit) => {
-        if (path === '/api/rooms' && options.method === 'POST') {
-          payload = JSON.parse(String(options.body));
+        if (options.method === 'POST') {
+          payloads.push([path, JSON.parse(String(options.body))]);
           return Response.json({ ok: true });
         }
+        if (failRefresh) return Response.json({error: 'offline'}, {status: 503});
         return app.request(path, options);
       },
     });
-    const { provider, voice, screenVisionLabel, liveNotice, createBtn } = elements;
+    await elements.createBtn.addEventListener.mock.calls[0][1]();
+    expect(payloads[0]).toEqual(['/api/rooms', { title: '', autoJoinAgent: false }]);
+    window.editAgent(room.id);
+    const { provider, voice, screenVisionLabel, liveNotice } = elements;
     const change = provider.addEventListener.mock.calls[0][1];
     expect(provider.value).toBe('gemini');
     provider.value = 'openai-live';
@@ -101,13 +112,34 @@ describe('Admin & Public Hono servers', () => {
     expect(voice.value).toBe('harema');
     expect(voice.innerHTML).toContain('shida');
     voice.value = 'shida';
-    await createBtn.addEventListener.mock.calls[0][1]();
-    expect(payload).toMatchObject({ provider: 'openai-live', voice: 'shida', enableScreenVision: false });
+    expect(elements.listenToAgents.checked).toBe(false);
+    elements.presetName.value = '司会';
+    elements.savePreset.addEventListener.mock.calls[0][1]();
+    expect(storage.size).toBe(1);
+    expect([...storage.values()][0]).not.toContain('test-openai-key');
+    await elements.submitAgent.addEventListener.mock.calls[0][1]();
+    expect(payloads[1]).toMatchObject(['/api/rooms/' + room.id + '/agents', {
+      provider: 'openai-live', voice: 'shida', enableScreenVision: false, listenToAgents: false,
+    }]);
+    await window.invitePreset('another-room', 0, 1);
+    expect(payloads[2]).toMatchObject(['/api/rooms/another-room/agents', { provider: 'openai-live', voice: 'shida' }]);
     provider.value = 'gemini';
     change();
     expect(screenVisionLabel.hidden).toBe(false);
     expect(liveNotice.hidden).toBe(true);
     expect(voice.value).toBe('Aoede');
+    elements.presetName.value = 'Gemini';
+    elements.savePreset.addEventListener.mock.calls[0][1]();
+    await window.invitePreset('another-room', 0, 2);
+    expect(elements.roomsContainer.innerHTML).toContain("invitePreset('" + room.id + "',0,2)");
+    failRefresh = true;
+    elements.presetList.value = '0';
+    elements.deletePreset.addEventListener.mock.calls[0][1]();
+    const before = payloads.length;
+    await window.invitePreset(room.id, 0, 2);
+    expect(payloads).toHaveLength(before);
+    expect(elements.error.textContent).toContain('プリセットが変更');
+    expect(elements.roomRefreshError.textContent).toContain('offline');
   });
 
   it('creates a room without auto-joining agent and issues anonymous token on public app', async () => {
@@ -149,7 +181,7 @@ describe('Admin & Public Hono servers', () => {
       const createRes = await adminApp.request('/api/rooms', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: '失敗する会議' }),
+        body: JSON.stringify({ title: '失敗する会議', autoJoinAgent: true }),
       });
 
       expect(createRes.status).toBe(400);
