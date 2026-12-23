@@ -588,6 +588,7 @@ const ADMIN_HTML = `<!doctype html>
 
     const presetKey = 'meeting-agent-presets-v1';
     let presets = [];
+    let presetVersion = 0;
     try {
       const stored = JSON.parse(localStorage.getItem(presetKey) || '[]');
       if (Array.isArray(stored)) presets = stored.filter(p => typeof p?.name === 'string' && p.settings?.provider);
@@ -607,8 +608,10 @@ const ADMIN_HTML = `<!doctype html>
       const button = (label, action, body = '{}') =>
         \`<button class="secondary" onclick="doAction('\${path}\${action}', 'POST', \${body})">\${label}</button>\`;
       const actions = [];
+      if (!a.leaving && (a.connected || a.joining)) {
+        actions.push(button(a.joining ? '接続を中止' : '退出', 'leave'));
+      }
       if (!a.leaving && !r.finishPhase) {
-        if (a.connected || a.joining) actions.push(button(a.joining ? '接続を中止' : '退出', 'leave'));
         if (a.connected) {
           actions.push(button(a.muted ? 'ミュート解除' : 'ミュート', 'mute', '{muted:' + !a.muted + '}'));
           if (a.supportsTextInput) actions.push(\`<button class="secondary" onclick="sendSay('\${path}')">テキストで指示</button>\`);
@@ -637,7 +640,7 @@ const ADMIN_HTML = `<!doctype html>
         \${agents.map(a => agentControls(r, a)).join('')}
         \${canAdd ? \`<div class="actions">
           <button onclick="editAgent('\${r.id}')">＋ AI を追加</button>
-          \${presets.map((p, i) => \`<button class="secondary" onclick="invitePreset('\${r.id}',\${i})">＋ \${escapeText(p.name)}\${p.settings.listenToAgents ? '（AI の声も聞く）' : ''}</button>\`).join('')}
+          \${presets.map((p, i) => \`<button class="secondary" onclick="invitePreset('\${r.id}',\${i},\${presetVersion})">＋ \${escapeText(p.name)}\${p.settings.listenToAgents ? '（AI の声も聞く）' : ''}</button>\`).join('')}
         </div>\` : ''}
         \${!r.finishPhase ? '<div class="hint">1室につき4人まで。<br>AI ごとに料金が発生し、時間課金のモデルではミュート中も課金されます。</div>' : ''}
       </section>\`;
@@ -820,6 +823,7 @@ const ADMIN_HTML = `<!doctype html>
       try {
         localStorage.setItem(presetKey, JSON.stringify(next));
         presets = next;
+        presetVersion++;
         updatePresets(selected);
         $('presetStatus').textContent = selected < 0 ? '削除しました。' : '保存しました。';
         $('agentError').textContent = '';
@@ -870,7 +874,13 @@ const ADMIN_HTML = `<!doctype html>
       }
     }
 
-    window.invitePreset = (roomId, i) => invite(roomId, null, presets[i].settings, false);
+    window.invitePreset = (roomId, i, version) => {
+      if (version !== presetVersion || !presets[i]) {
+        $('error').textContent = 'プリセットが変更されたため、一覧を更新して選び直してください。';
+        return refreshRooms();
+      }
+      return invite(roomId, null, presets[i].settings, false);
+    };
     $('submitAgent').addEventListener('click', () => invite(editing.roomId, editing.agentId, readSettings(), true));
     $('cancelAgent').addEventListener('click', () => $('agentDialog').close());
     $('provider').addEventListener('change', populateVoices);

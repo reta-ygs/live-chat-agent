@@ -278,6 +278,51 @@ it.each([
   expect(socket.sent).toHaveLength(4);
 });
 
+it.each([
+  ['gemini', 16000], ['gemini-duplex', 16000], ['openai', 24000],
+] as const)('mixes simultaneous human and allowed peer audio for %s on one clock', async (name, rate) => {
+  vi.useFakeTimers();
+  const provider = {
+    provider: name, inputSampleRate: rate, supportsVideoFrames: false,
+    connect: vi.fn(async () => {}), sendAudioPcm: vi.fn(), sendText: vi.fn(), close: vi.fn(), isOpen: () => true,
+  };
+  const agent = new LiveKitAgentSession({
+    provider, token: 'test', livekitUrl: 'wss://example.test',
+    enableScreenVision: false, screenVisionIntervalMs: 500, allowInterruption: true,
+  });
+  await agent.start();
+  const attach = (identity: string) => {
+    let controller!: ReadableStreamDefaultController;
+    const track = new ReadableStream({ start(c) { controller = c; } });
+    livekit.rooms[0].emit('track', Object.assign(track, { kind: 1 }), { source: 1 }, { identity });
+    return controller;
+  };
+  const human = attach('guest-test');
+  const peer = attach('ai-agent-other');
+  const frame = (level: number) => ({ data: new Int16Array(rate / 50).fill(level) });
+  agent.setListening(true);
+  for (let i = 0; i < 4; i++) {
+    human.enqueue(frame(2000));
+    await vi.advanceTimersByTimeAsync(20);
+  }
+  await vi.advanceTimersByTimeAsync(500);
+  expect(provider.sendAudioPcm).toHaveBeenCalledTimes(4);
+  expect(livekit.clear).not.toHaveBeenCalled();
+  human.enqueue(frame(100));
+  peer.enqueue(frame(800));
+  await vi.advanceTimersByTimeAsync(20);
+  expect(provider.sendAudioPcm).toHaveBeenCalledTimes(5);
+  expect(provider.sendAudioPcm.mock.lastCall![0]).toEqual(Buffer.from(frame(900).data.buffer));
+  agent.setListening(false);
+  human.enqueue(frame(100));
+  peer.enqueue(frame(800));
+  await vi.advanceTimersByTimeAsync(20);
+  expect(provider.sendAudioPcm.mock.lastCall![0]).toEqual(Buffer.from(frame(100).data.buffer));
+  human.close();
+  peer.close();
+  await agent.stop();
+});
+
 it('only sends peer audio after opt-in and fresh human speech, and flushes it on opt-out', async () => {
   vi.useFakeTimers();
   const provider = {

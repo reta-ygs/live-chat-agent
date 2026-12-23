@@ -82,17 +82,20 @@ describe('Admin & Public Hono servers', () => {
     });
     const elements: Record<string, ReturnType<typeof makeElement>> = {};
     const payloads: unknown[] = [];
-    const window = {} as { editAgent: (id: string) => void; invitePreset: (id: string, index: number) => Promise<void> };
+    const window = {} as { editAgent: (id: string) => void; invitePreset: (id: string, index: number, version: number) => Promise<void> };
     const storage = new Map<string, string>();
+    let failRefresh = false;
     await runInNewContext(script.slice(0, script.lastIndexOf('setInterval(')), {
       document: { getElementById: (id: string) => elements[id] ??= makeElement() },
       window,
+      confirm: () => true,
       localStorage: { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) },
       fetch: (path: string, options: RequestInit) => {
         if (options.method === 'POST') {
           payloads.push([path, JSON.parse(String(options.body))]);
           return Response.json({ ok: true });
         }
+        if (failRefresh) return Response.json({error: 'offline'}, {status: 503});
         return app.request(path, options);
       },
     });
@@ -118,13 +121,25 @@ describe('Admin & Public Hono servers', () => {
     expect(payloads[1]).toMatchObject(['/api/rooms/' + room.id + '/agents', {
       provider: 'openai-live', voice: 'shida', enableScreenVision: false, listenToAgents: false,
     }]);
-    await window.invitePreset('another-room', 0);
+    await window.invitePreset('another-room', 0, 1);
     expect(payloads[2]).toMatchObject(['/api/rooms/another-room/agents', { provider: 'openai-live', voice: 'shida' }]);
     provider.value = 'gemini';
     change();
     expect(screenVisionLabel.hidden).toBe(false);
     expect(liveNotice.hidden).toBe(true);
     expect(voice.value).toBe('Aoede');
+    elements.presetName.value = 'Gemini';
+    elements.savePreset.addEventListener.mock.calls[0][1]();
+    await window.invitePreset('another-room', 0, 2);
+    expect(elements.roomsContainer.innerHTML).toContain("invitePreset('" + room.id + "',0,2)");
+    failRefresh = true;
+    elements.presetList.value = '0';
+    elements.deletePreset.addEventListener.mock.calls[0][1]();
+    const before = payloads.length;
+    await window.invitePreset(room.id, 0, 2);
+    expect(payloads).toHaveLength(before);
+    expect(elements.error.textContent).toContain('プリセットが変更');
+    expect(elements.roomRefreshError.textContent).toContain('offline');
   });
 
   it('creates a room without auto-joining agent and issues anonymous token on public app', async () => {

@@ -1312,6 +1312,39 @@ describe('recording lifecycle', () => {
     expect(rooms.getRoom(id)?.finishPhase).toBe('stopping');
   });
 
+  it.each(['rejection', 'timeout'])('keeps AI leave available during recording %s review', async scenario => {
+    const { rooms, admin, id, rpc, stops, finish, poll, flush } = await meeting();
+    vi.spyOn(LiveKitAgentSession.prototype, 'start').mockResolvedValue(undefined);
+    const stop = vi.spyOn(LiveKitAgentSession.prototype, 'stop').mockResolvedValue(undefined);
+    await rooms.addAgent(id, { provider: 'gemini' });
+    const { agents } = await rooms.addAgent(id, { provider: 'gemini' });
+    const { attemptId } = (await rooms.startRecording(id)).recordingAttempt!;
+    vi.useFakeTimers({ toFake: ['performance'] });
+    rpc.stop = async row => scenario === 'rejection'
+      ? Response.json({ code: 'permission_denied' }, { status: 403 })
+      : Response.json({ ...row, status: 'EGRESS_ENDING' });
+    await finish(attemptId);
+    await flush();
+    await vi.advanceTimersByTimeAsync(91000);
+    await poll();
+    expect(rooms.getRoom(id)?.finishPhase).toBe('review');
+    for (const agent of agents) {
+      const path = '/api/rooms/' + id + '/agents/' + agent.id;
+      const page = await renderRooms(admin);
+      expect(page).toContain(path + '/leave');
+      expect(page).not.toContain('再参加');
+      const action = (name: string) => admin.request(path + '/' + name, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      });
+      expect((await action('leave')).status).toBe(200);
+      expect((await action('join')).status).toBe(400);
+    }
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect(stops).toEqual(['job-0']);
+    expect(rooms.getRoom(id)?.recordingAttempt?.attemptId).toBe(attemptId);
+    expect(rooms.getRoom(id)?.finishPhase).toBe('review');
+  });
+
   it('keeps one recording through a model switch and stops every AI before closing', async () => {
     const { rooms, id, stops, saved, finish, flush, config } = await meeting();
     config.openaiCredential = 'fixture';

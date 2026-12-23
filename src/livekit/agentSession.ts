@@ -54,7 +54,7 @@ export class LiveKitAgentSession {
   private readonly room = new Room();
   private audioSource: AudioSource | null = null;
   private localTrack: LocalAudioTrack | null = null;
-  private readonly inputMixer?: PcmMixer;
+  private readonly inputMixer: PcmMixer;
   private readonly playout = new AudioPlayout();
   private peerGate?: PeerAudioGate;
   private readonly peerTracks = new Set<RemoteTrack>();
@@ -70,9 +70,7 @@ export class LiveKitAgentSession {
   constructor(options: LiveKitAgentSessionOptions) {
     this.options = options;
     if (options.listenToAgents) this.peerGate = new PeerAudioGate();
-    if (options.provider.provider === 'openai-live') {
-      this.inputMixer = new PcmMixer(options.provider.inputSampleRate * FRAME_MS / 1000);
-    }
+    this.inputMixer = new PcmMixer(options.provider.inputSampleRate * FRAME_MS / 1000);
     this.screenVisionEnabled = options.enableScreenVision && options.provider.supportsVideoFrames;
   }
 
@@ -189,7 +187,7 @@ export class LiveKitAgentSession {
       }
 
       this.playout.start(this.audioSource);
-      if (this.inputMixer) this.startInputClock(this.inputMixer);
+      this.startInputClock(this.inputMixer);
       console.log(`[LiveKit] AI Agent joined room "${this.room.name}"`);
     } catch (err) {
       await this.stop().catch(() => {});
@@ -212,7 +210,7 @@ export class LiveKitAgentSession {
   setListening(enabled: boolean): void {
     if (enabled === !!this.peerGate) return;
     this.peerGate = enabled ? new PeerAudioGate() : undefined;
-    for (const track of this.peerTracks) this.inputMixer?.remove(track);
+    for (const track of this.peerTracks) this.inputMixer.remove(track);
   }
 
   setMuted(muted: boolean): void {
@@ -245,7 +243,9 @@ export class LiveKitAgentSession {
     let deadline = performance.now() + FRAME_MS;
     const tick = () => {
       if (this.closed) return;
-      this.options.provider.sendAudioPcm(mixer.mix());
+      if (this.options.provider.provider === 'openai-live' || mixer.hasInput) {
+        this.options.provider.sendAudioPcm(mixer.mix());
+      }
       const now = performance.now();
       deadline += FRAME_MS;
       if (deadline <= now) deadline = now + FRAME_MS;
@@ -256,11 +256,12 @@ export class LiveKitAgentSession {
 
   private async pumpAudioTrack(track: RemoteTrack, microphone: boolean, identity: string): Promise<void> {
     const peer = identity.startsWith('ai-agent-');
+    const localInterruption = this.options.provider.provider === 'openai-live' && this.options.allowInterruption;
     const measureVoicedMs = microphoneActivity(this.options.provider.inputSampleRate);
     const stream = new AudioStream(track, {
       sampleRate: this.options.provider.inputSampleRate,
       numChannels: 1,
-      frameSizeMs: this.inputMixer ? FRAME_MS : undefined,
+      frameSizeMs: FRAME_MS,
     });
     const reader = stream.getReader();
     if (peer) this.peerTracks.add(track);
@@ -272,26 +273,16 @@ export class LiveKitAgentSession {
         const now = performance.now();
         if (peer) {
           if (!this.peerGate?.accepts(identity, measureVoicedMs(frame.data, now) > 0, now)) continue;
-        } else if (microphone && (this.peerGate || (this.inputMixer && this.options.allowInterruption))) {
+        } else if (microphone && (this.peerGate || localInterruption)) {
           const voicedMs = measureVoicedMs(frame.data, now);
           if (voicedMs >= MIC_ONSET_MS) this.peerGate?.humanSpeech(now);
           const yielding = now < this.yieldUntil;
-          if (this.inputMixer && this.options.allowInterruption &&
-              (voicedMs >= MIC_ONSET_MS || (yielding && voicedMs > 0))) {
+          if (localInterruption && (voicedMs >= MIC_ONSET_MS || (yielding && voicedMs > 0))) {
             if (!yielding) this.interruptPlayback();
             this.yieldUntil = now + MIC_HOLD_MS;
           }
         }
-        if (this.inputMixer) {
-          this.inputMixer.push(track, frame.data);
-          continue;
-        }
-        const pcm = Buffer.from(
-          frame.data.buffer,
-          frame.data.byteOffset,
-          frame.data.byteLength,
-        );
-        this.options.provider.sendAudioPcm(pcm);
+        this.inputMixer.push(track, frame.data);
       }
     } catch (err) {
       if (!this.closed) {
@@ -299,7 +290,7 @@ export class LiveKitAgentSession {
       }
     } finally {
       this.peerTracks.delete(track);
-      this.inputMixer?.remove(track);
+      this.inputMixer.remove(track);
       reader.releaseLock();
     }
   }
