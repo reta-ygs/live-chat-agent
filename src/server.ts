@@ -5,8 +5,11 @@ import {
   getProviderCredential,
   getVoiceOptionsForProvider,
   MODE_PRESETS,
+  OFFLOAD_PROVIDERS,
+  OFFLOAD_REASONING_EFFORTS,
   PROVIDER_OPTIONS,
   resolveVoiceForProvider,
+  supportsOffload,
   supportsScreenVision,
   type AppConfig,
 } from './config.js';
@@ -85,6 +88,16 @@ export function createAdminApp(
       voices: Object.fromEntries(PROVIDER_OPTIONS.map(p => [p, getVoiceOptionsForProvider(p)])),
       defaultVoices: Object.fromEntries(PROVIDER_OPTIONS.map(p => [p, resolveVoiceForProvider(p, null, config)])),
       screenVisionProviders: availableProviders.filter(supportsScreenVision),
+      offload: {
+        supportedProviders: PROVIDER_OPTIONS.filter(supportsOffload),
+        backendCredentials: {
+          gemini: Boolean(config.geminiApiKey),
+          openai: Boolean(config.openaiCredential),
+        },
+        providers: OFFLOAD_PROVIDERS,
+        reasoningEfforts: OFFLOAD_REASONING_EFFORTS,
+        defaults: config.offload,
+      },
     });
   });
 
@@ -489,6 +502,29 @@ const ADMIN_HTML = `<!doctype html>
       <input id="screenVision" type="checkbox" />
       画面共有の読み取りを有効にする（Gemini Live）
     </label>
+    <label id="offloadEnabledLabel" class="checkbox">
+      <input id="offloadEnabled" type="checkbox" />
+      深い思考・調査をバックエンド LLM へオフロードする
+    </label>
+    <div id="offloadSettings">
+      <div class="row">
+        <div>
+          <label for="offloadProvider">思考バックエンド</label>
+          <select id="offloadProvider"></select>
+        </div>
+        <div>
+          <label for="offloadReasoning">推論強度</label>
+          <select id="offloadReasoning"></select>
+        </div>
+      </div>
+      <label for="offloadModel">バックエンドモデル（空欄で既定）</label>
+      <input id="offloadModel" maxlength="200" placeholder="例: gemini-3.8-flash / gpt-6.3-astra" />
+      <label class="checkbox">
+        <input id="offloadWebSearch" type="checkbox" />
+        バックエンドの組み込み Web 検索を使う
+      </label>
+      <p class="hint">フロントの音声モデルは会話を続け、結果だけを自然なタイミングで織り込みます。<br>思考バックエンドの利用料と Web 検索料金が発生することがあります。</p>
+    </div>
     <label class="checkbox">
       <input id="listenToAgents" type="checkbox" />
       他の AI の発言を聞く（人間の発話後に1回だけ）
@@ -535,12 +571,20 @@ const ADMIN_HTML = `<!doctype html>
     let cfg = null;
     const $ = (id) => document.getElementById(id);
 
+    function updateOffloadVisibility() {
+      $('offloadSettings').hidden = $('offloadEnabledLabel').hidden || !$('offloadEnabled').checked;
+    }
+
     function populateVoices() {
       const p = $('provider').value;
       const voices = cfg.voices[p] || [];
       $('screenVision').disabled = !cfg.screenVisionProviders.includes(p);
       $('screenVisionLabel').hidden = $('screenVision').disabled;
       $('liveNotice').hidden = p !== 'openai-live' && p !== 'gemini-duplex';
+      const offloadSupported = cfg.offload.supportedProviders.includes(p);
+      $('offloadEnabledLabel').hidden = !offloadSupported;
+      if (!offloadSupported) $('offloadEnabled').checked = false;
+      updateOffloadVisibility();
       $('customPrompt').placeholder = $('screenVision').disabled
         ? '例: 議論の最後に決定事項をまとめてください'
         : '例: 画面共有のアーキテクチャ図を見ながら議論してください';
@@ -568,6 +612,18 @@ const ADMIN_HTML = `<!doctype html>
       $('mode').innerHTML = cfg.modes
         .map((m) => \`<option value="\${m.id}">\${m.label} — \${m.description}</option>\`)
         .join('');
+      const offloadLabels = { auto: 'フロントと同じ系統（自動）', gemini: 'Gemini', openai: 'OpenAI' };
+      $('offloadProvider').innerHTML = cfg.offload.providers
+        .map((v) => '<option value="' + v + '">' + offloadLabels[v] + '</option>')
+        .join('');
+      const effortLabels = { low: '低（高速）', medium: '中（標準）', high: '高（熟考）' };
+      $('offloadReasoning').innerHTML = cfg.offload.reasoningEfforts
+        .map((v) => '<option value="' + v + '">' + effortLabels[v] + '</option>')
+        .join('');
+      $('offloadProvider').value = cfg.offload.defaults.provider;
+      $('offloadReasoning').value = cfg.offload.defaults.reasoningEffort;
+      $('offloadWebSearch').checked = cfg.offload.defaults.webSearch;
+      $('offloadEnabled').checked = cfg.offload.defaults.enabled;
       $('botName').value = cfg.defaultBotName;
       populateVoices();
     }
@@ -624,9 +680,21 @@ const ADMIN_HTML = `<!doctype html>
           if (!a.connected) actions.push(button('一覧から削除', 'remove'));
         }
       }
+      const offloadStatus = {
+        idle: '待機中', thinking: '思考中', completed: '完了', error: 'エラー', cancelled: 'キャンセル',
+      }[a.offloadState?.status || 'idle'];
+      const offloadBackend = a.offloadState?.provider
+        ? a.offloadState.provider + ' / ' + (a.offloadState.model || '')
+        : a.offload?.provider === 'auto'
+          ? '自動（フロントと同じ系統）'
+          : a.offload?.provider + ' / ' + (a.offload?.model || '既定モデル');
+      const offloadLine = a.offload?.enabled
+        ? \`<div class="hint">思考オフロード: \${escapeText(offloadStatus)} ・ \${escapeText(offloadBackend)}\${a.offloadState?.detail ? ' ・ ' + escapeText(a.offloadState.detail) : ''}</div>\`
+        : '';
       return \`<div class="agent">
         <strong>\${escapeText(a.botName)}</strong> <span class="badge \${a.connected ? 'ok' : ''}">\${state}</span>
         <div class="hint">\${escapeText(a.model)} ・ \${escapeText(a.voice)} ・ \${escapeText(cfg.modes?.find(m => m.id === a.mode)?.label || a.mode)}</div>
+        \${offloadLine}
         <div class="actions">\${actions.join('')}</div>
         \${a.lastError ? '<div class="error">' + escapeText(a.lastError) + '</div>' : ''}
       </div>\`;
@@ -774,6 +842,13 @@ const ADMIN_HTML = `<!doctype html>
         customPrompt: $('customPrompt').value,
         enableScreenVision: !$('screenVision').disabled && $('screenVision').checked,
         listenToAgents: $('listenToAgents').checked,
+        offload: {
+          enabled: cfg.offload.supportedProviders.includes($('provider').value) && $('offloadEnabled').checked,
+          provider: $('offloadProvider').value,
+          model: $('offloadModel').value.trim() || undefined,
+          reasoningEffort: $('offloadReasoning').value,
+          webSearch: $('offloadWebSearch').checked,
+        },
       };
     }
 
@@ -786,6 +861,12 @@ const ADMIN_HTML = `<!doctype html>
       $('screenVision').checked = settings?.enableScreenVision === true;
       $('listenToAgents').checked = settings?.listenToAgents === true;
       $('customPrompt').value = settings?.customPrompt || '';
+      $('offloadEnabled').checked = settings?.offload?.enabled ?? cfg.offload.defaults.enabled;
+      $('offloadProvider').value = settings?.offload?.provider || cfg.offload.defaults.provider;
+      $('offloadReasoning').value = settings?.offload?.reasoningEffort || cfg.offload.defaults.reasoningEffort;
+      $('offloadWebSearch').checked = settings?.offload?.webSearch ?? cfg.offload.defaults.webSearch;
+      $('offloadModel').value = settings?.offload?.model || '';
+      updateOffloadVisibility();
     }
 
     function updatePresets(index = -1) {
@@ -884,6 +965,7 @@ const ADMIN_HTML = `<!doctype html>
     $('submitAgent').addEventListener('click', () => invite(editing.roomId, editing.agentId, readSettings(), true));
     $('cancelAgent').addEventListener('click', () => $('agentDialog').close());
     $('provider').addEventListener('change', populateVoices);
+    $('offloadEnabled').addEventListener('change', updateOffloadVisibility);
     $('createBtn').addEventListener('click', async () => {
       $('error').textContent = '';
       $('createBtn').disabled = true;

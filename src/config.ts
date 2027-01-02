@@ -10,6 +10,43 @@ export type BotMode = (typeof BOT_MODES)[number];
 export const RECORDING_FORMATS = ['mp4', 'ogg'] as const;
 export type RecordingFormat = (typeof RECORDING_FORMATS)[number];
 
+export const OFFLOAD_PROVIDERS = ['auto', 'gemini', 'openai'] as const;
+export type OffloadProviderPreference = (typeof OFFLOAD_PROVIDERS)[number];
+export type OffloadBackendProvider = Exclude<OffloadProviderPreference, 'auto'>;
+
+export const OFFLOAD_REASONING_EFFORTS = ['low', 'medium', 'high'] as const;
+export type OffloadReasoningEffort = (typeof OFFLOAD_REASONING_EFFORTS)[number];
+
+export interface OffloadSettings {
+  enabled: boolean;
+  provider: OffloadProviderPreference;
+  model?: string;
+  reasoningEffort: OffloadReasoningEffort;
+  webSearch: boolean;
+}
+
+export interface OffloadDefaults {
+  enabled: boolean;
+  provider: OffloadProviderPreference;
+  geminiModel: string;
+  openaiModel: string;
+  reasoningEffort: OffloadReasoningEffort;
+  webSearch: boolean;
+  timeoutMs: number;
+}
+
+export interface ResolvedOffloadSettings {
+  enabled: boolean;
+  provider: OffloadProviderPreference;
+  backendProvider?: OffloadBackendProvider;
+  backendModel?: string;
+  credential?: ProviderCredential;
+  model?: string;
+  reasoningEffort: OffloadReasoningEffort;
+  webSearch: boolean;
+  timeoutMs: number;
+}
+
 export const GEMINI_VOICE_OPTIONS = [
   'Aoede',
   'Puck',
@@ -128,6 +165,7 @@ export interface AppConfig {
   prefixPaddingMs: number;
   screenVisionIntervalMs: number;
   defaultBotName: string;
+  offload: OffloadDefaults;
   r2?: R2RecordingConfig;
 }
 
@@ -149,6 +187,94 @@ export function supportsScreenVision(provider: VoiceProvider): boolean {
 
 export function supportsTextInput(provider: VoiceProvider): boolean {
   return provider === 'gemini' || provider === 'openai';
+}
+
+export function supportsOffload(provider: VoiceProvider): boolean {
+  return provider === 'gemini' || provider === 'openai';
+}
+
+export function isOffloadProvider(value: string | undefined | null): value is OffloadProviderPreference {
+  return value !== undefined && value !== null && (OFFLOAD_PROVIDERS as readonly string[]).includes(value);
+}
+
+export function isOffloadReasoningEffort(value: string | undefined | null): value is OffloadReasoningEffort {
+  return value !== undefined && value !== null && (OFFLOAD_REASONING_EFFORTS as readonly string[]).includes(value);
+}
+
+export function normalizeOffloadSettings(raw: unknown, defaults: OffloadDefaults): OffloadSettings {
+  if (raw === undefined) {
+    return {
+      enabled: defaults.enabled,
+      provider: defaults.provider,
+      reasoningEffort: defaults.reasoningEffort,
+      webSearch: defaults.webSearch,
+    };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid offload settings.');
+  }
+  const input = raw as Record<string, unknown>;
+  const enabled = input.enabled === undefined ? undefined : input.enabled;
+  const webSearch = input.webSearch === undefined ? undefined : input.webSearch;
+  const modelValue = input.model === undefined ? undefined : input.model;
+  if ((enabled !== undefined && typeof enabled !== 'boolean') ||
+      (webSearch !== undefined && typeof webSearch !== 'boolean') ||
+      (modelValue !== undefined && typeof modelValue !== 'string')) {
+    throw new Error('Invalid offload settings.');
+  }
+  const provider = input.provider === undefined ? undefined : input.provider;
+  if (provider !== undefined && (typeof provider !== 'string' || !isOffloadProvider(provider))) {
+    throw new Error('Invalid offload provider.');
+  }
+  const reasoningEffort = input.reasoningEffort === undefined ? undefined : input.reasoningEffort;
+  if (
+    reasoningEffort !== undefined &&
+    (typeof reasoningEffort !== 'string' || !isOffloadReasoningEffort(reasoningEffort))
+  ) {
+    throw new Error('Invalid offload reasoning effort.');
+  }
+  const model = typeof modelValue === 'string' ? modelValue.trim() || undefined : undefined;
+  if ((model?.length ?? 0) > 200) throw new Error('Offload model is too long.');
+  return {
+    enabled: typeof enabled === 'boolean' ? enabled : defaults.enabled,
+    provider: isOffloadProvider(provider as string) ? provider as OffloadProviderPreference : defaults.provider,
+    model,
+    reasoningEffort: isOffloadReasoningEffort(reasoningEffort as string)
+      ? reasoningEffort as OffloadReasoningEffort
+      : defaults.reasoningEffort,
+    webSearch: typeof webSearch === 'boolean' ? webSearch : defaults.webSearch,
+  };
+}
+
+export function resolveOffloadSettings(
+  settings: OffloadSettings,
+  frontProvider: VoiceProvider,
+  config: AppConfig,
+): ResolvedOffloadSettings {
+  const base = {
+    enabled: false,
+    provider: settings.provider,
+    model: settings.model,
+    reasoningEffort: settings.reasoningEffort,
+    webSearch: settings.webSearch,
+    timeoutMs: config.offload.timeoutMs,
+  };
+  if (!settings.enabled || !supportsOffload(frontProvider)) return base;
+  const backendProvider: OffloadBackendProvider = settings.provider === 'auto'
+    ? frontProvider === 'openai' ? 'openai' : 'gemini'
+    : settings.provider;
+  const credential = backendProvider === 'openai' ? config.openaiCredential : config.geminiApiKey;
+  if (!credential) {
+    throw new Error(`API key for offload backend "${backendProvider}" is not configured.`);
+  }
+  return {
+    ...base,
+    enabled: true,
+    backendProvider,
+    backendModel: settings.model?.trim() ||
+      (backendProvider === 'openai' ? config.offload.openaiModel : config.offload.geminiModel),
+    credential,
+  };
 }
 
 function isOpenAI(provider: VoiceProvider): boolean {
@@ -241,6 +367,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ? (rawOpenaiVoice as OpenAIVoice)
     : 'marin';
 
+  const rawOffloadProvider = env.OFFLOAD_PROVIDER?.trim().toLowerCase() || 'auto';
+  if (!isOffloadProvider(rawOffloadProvider)) {
+    throw new Error(`OFFLOAD_PROVIDER must be one of ${OFFLOAD_PROVIDERS.join(', ')}.`);
+  }
+  const rawOffloadReasoning = env.OFFLOAD_REASONING_EFFORT?.trim().toLowerCase() || 'medium';
+  if (!isOffloadReasoningEffort(rawOffloadReasoning)) {
+    throw new Error(`OFFLOAD_REASONING_EFFORT must be one of ${OFFLOAD_REASONING_EFFORTS.join(', ')}.`);
+  }
+
   const r2AccountId = env.R2_ACCOUNT_ID?.trim();
   const r2Bucket = env.R2_BUCKET?.trim();
   const r2AccessKeyId = env.R2_ACCESS_KEY_ID?.trim();
@@ -284,6 +419,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     prefixPaddingMs: parseIntEnv(env.PREFIX_PADDING_MS, 250, 0),
     screenVisionIntervalMs: parseIntEnv(env.SCREEN_VISION_INTERVAL_MS, 1500, 500),
     defaultBotName: env.DEFAULT_BOT_NAME?.trim() || 'AI Agent',
+    offload: {
+      enabled: parseBoolEnv(env.OFFLOAD_ENABLED, false),
+      provider: rawOffloadProvider,
+      geminiModel: env.OFFLOAD_GEMINI_MODEL?.trim() || 'gemini-3.8-flash',
+      openaiModel: env.OFFLOAD_OPENAI_MODEL?.trim() || 'gpt-6.3-astra',
+      reasoningEffort: rawOffloadReasoning,
+      webSearch: parseBoolEnv(env.OFFLOAD_WEB_SEARCH, true),
+      timeoutMs: parseIntEnv(env.OFFLOAD_TIMEOUT_MS, 45_000, 5_000),
+    },
     r2,
   };
 }

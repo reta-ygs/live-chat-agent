@@ -67,6 +67,25 @@ Kubernetes では Workload Identity Federation の外部アカウント設定を
 キーの更新後はプロセスを再起動してください。
 ローカルでは `GEMINI_SECRET_RESOURCE` を省略して `GEMINI_API_KEY` を利用できます。
 
+### 深い思考・調査のバックエンドオフロード
+
+`gemini` または `openai` をフロントに選んだ AI では、管理画面の「深い思考・調査をバックエンド LLM へオフロードする」を有効にできます。
+フロントの音声モデルは会話を継続し、複雑な推論・比較・調査だけをバックエンドへ非同期で依頼します。
+完了結果は会話の切れ目で注入され、話題変更やキャンセル時には古い結果を破棄します。
+`openai-live` と `gemini-duplex` では既存どおりこの機能は無効です。
+
+既定値は環境変数で変更でき、管理画面・API・ブラウザプリセットから AI ごとに上書きできます。
+
+- `OFFLOAD_ENABLED`: 既定で有効にするか（既定 `false`）
+- `OFFLOAD_PROVIDER`: `auto`（フロントと同じ系統）・`gemini`・`openai`
+- `OFFLOAD_GEMINI_MODEL` / `OFFLOAD_OPENAI_MODEL`: バックエンドモデル（既定 `gemini-3.8-flash` / `gpt-6.3-astra`）
+- `OFFLOAD_REASONING_EFFORT`: `low`・`medium`・`high`
+- `OFFLOAD_WEB_SEARCH`: プロバイダ組み込み Web 検索を使うか（既定 `true`）
+- `OFFLOAD_TIMEOUT_MS`: バックエンド応答のタイムアウト（既定 `45000`、最小 `5000`）
+
+バックエンド呼び出しにも各プロバイダの利用料と、有効時は Web 検索料金が発生することがあります。
+OpenAI Workload Identity Federation を使う場合、バックエンド呼び出しのたびに短期トークンを再解決します。
+
 ### GPT-Live-1.2 で日本語の会議に参加する
 
 OpenAI の認証を設定すると、管理画面で AI 参加者ごとに「GPT-Live-1.2」を選べます。

@@ -37,6 +37,22 @@ describe('Admin & Public Hono servers', () => {
     expect(body.availableProviders).toEqual(['gemini', 'gemini-duplex']);
     expect(body.publicBaseUrl).toBe('https://ai-meet.reta.dev');
     expect(body.livekitConfigured).toBe(true);
+    expect(body).toMatchObject({
+      offload: {
+        supportedProviders: ['gemini', 'openai'],
+        backendCredentials: { gemini: true, openai: false },
+        providers: ['auto', 'gemini', 'openai'],
+        reasoningEfforts: ['low', 'medium', 'high'],
+        defaults: {
+          enabled: false,
+          provider: 'auto',
+          geminiModel: 'gemini-3.8-flash',
+          openaiModel: 'gpt-6.3-astra',
+          reasoningEffort: 'medium',
+          webSearch: true,
+        },
+      },
+    });
   });
 
   it('offers GPT-Live with OpenAI credentials and enforces audio-only room capabilities', async () => {
@@ -108,6 +124,8 @@ describe('Admin & Public Hono servers', () => {
     provider.value = 'openai-live';
     change();
     expect(screenVisionLabel.hidden).toBe(true);
+    expect(elements.offloadEnabledLabel.hidden).toBe(true);
+    expect(elements.offloadSettings.hidden).toBe(true);
     expect(liveNotice.hidden).toBe(false);
     expect(voice.value).toBe('harema');
     expect(voice.innerHTML).toContain('shida');
@@ -120,16 +138,31 @@ describe('Admin & Public Hono servers', () => {
     await elements.submitAgent.addEventListener.mock.calls[0][1]();
     expect(payloads[1]).toMatchObject(['/api/rooms/' + room.id + '/agents', {
       provider: 'openai-live', voice: 'shida', enableScreenVision: false, listenToAgents: false,
+      offload: expect.objectContaining({ enabled: false }),
     }]);
     await window.invitePreset('another-room', 0, 1);
     expect(payloads[2]).toMatchObject(['/api/rooms/another-room/agents', { provider: 'openai-live', voice: 'shida' }]);
     provider.value = 'gemini';
     change();
     expect(screenVisionLabel.hidden).toBe(false);
+    expect(elements.offloadEnabledLabel.hidden).toBe(false);
     expect(liveNotice.hidden).toBe(true);
     expect(voice.value).toBe('Aoede');
+    elements.offloadEnabled.checked = true;
+    elements.offloadProvider.value = 'openai';
+    elements.offloadReasoning.value = 'high';
+    elements.offloadModel.value = 'backend-custom';
+    elements.offloadWebSearch.checked = false;
     elements.presetName.value = 'Gemini';
     elements.savePreset.addEventListener.mock.calls[0][1]();
+    const storedPresets = JSON.parse([...storage.values()][0]) as Array<{ name: string; settings: { offload?: unknown } }>;
+    expect(storedPresets.find((preset) => preset.name === 'Gemini')?.settings.offload).toEqual({
+      enabled: true,
+      provider: 'openai',
+      model: 'backend-custom',
+      reasoningEffort: 'high',
+      webSearch: false,
+    });
     await window.invitePreset('another-room', 0, 2);
     expect(elements.roomsContainer.innerHTML).toContain("invitePreset('" + room.id + "',0,2)");
     failRefresh = true;

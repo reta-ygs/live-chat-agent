@@ -1,12 +1,20 @@
 import {
   ActivityHandling,
+  Behavior,
   EndSensitivity,
+  FunctionResponseScheduling,
   GoogleGenAI,
   Modality,
   StartSensitivity,
+  Type,
   type LiveServerMessage,
   type Session,
 } from '@google/genai';
+import {
+  CANCEL_OFFLOAD_TOOL_NAME,
+  OFFLOAD_TOOL_NAME,
+  type OffloadResult,
+} from '../offload/types.js';
 import type { RealtimeProvider, RealtimeProviderOptions } from './types.js';
 
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -63,6 +71,40 @@ export class GeminiLiveSession implements RealtimeProvider {
               silenceDurationMs: this.options.silenceDurationMs,
             },
           },
+          ...(this.options.offload
+            ? {
+                tools: [
+                  {
+                    functionDeclarations: [
+                      {
+                        name: OFFLOAD_TOOL_NAME,
+                        behavior: Behavior.NON_BLOCKING,
+                        description:
+                          '深い推論、複雑な比較検討、最新情報の調査が必要なときに、バックエンド LLM へ非同期で依頼する。会話は継続すること。',
+                        parameters: {
+                          type: Type.OBJECT,
+                          properties: {
+                            request: {
+                              type: Type.STRING,
+                              description: 'バックエンドで検討・調査する論点と必要なコンテキスト。',
+                            },
+                          },
+                          required: ['request'],
+                        },
+                      },
+                      {
+                        name: CANCEL_OFFLOAD_TOOL_NAME,
+                        description: '話題が変わった、またはユーザーが中止を求めたときに、進行中の思考オフロードをキャンセルする。',
+                        parameters: {
+                          type: Type.OBJECT,
+                          properties: {},
+                        },
+                      },
+                    ],
+                  },
+                ],
+              }
+            : {}),
         },
         callbacks: {
           onopen: () => {
@@ -78,6 +120,7 @@ export class GeminiLiveSession implements RealtimeProvider {
             this.options.onError?.(event);
           },
           onclose: (event: CloseEvent) => {
+            this.options.offload?.cancel(undefined, 'closed');
             const reason = `code=${event.code} reason=${event.reason || 'none'}`;
             console.log(`[Gemini] Live session closed (${reason})`);
             this.session = null;
@@ -144,6 +187,21 @@ export class GeminiLiveSession implements RealtimeProvider {
 
   private handleMessage(message: LiveServerMessage): void {
     if (this.closed) return;
+
+    const cancellation = message.toolCallCancellation;
+    if (cancellation?.ids?.length) {
+      for (const id of cancellation.ids) {
+        this.options.offload?.cancel(id);
+      }
+    }
+
+    const toolCall = message.toolCall;
+    if (toolCall?.functionCalls?.length) {
+      for (const call of toolCall.functionCalls) {
+        this.handleFunctionCall(call);
+      }
+    }
+
     const serverContent = message.serverContent;
     if (!serverContent) return;
 
@@ -162,6 +220,63 @@ export class GeminiLiveSession implements RealtimeProvider {
         this.options.onAudio(pcm24kMono);
       }
     }
+  }
+
+  private handleFunctionCall(call: {
+    id?: string;
+    name?: string;
+    args?: Record<string, unknown>;
+  }): void {
+    if (!this.options.offload) return;
+    if (call.name === CANCEL_OFFLOAD_TOOL_NAME) {
+      this.options.offload.cancel();
+      this.sendToolResponse(call, { output: '進行中の思考・調査はキャンセルしました。' });
+      return;
+    }
+    if (call.name !== OFFLOAD_TOOL_NAME) return;
+    const request = typeof call.args?.request === 'string' ? call.args.request : '';
+    const started = this.options.offload.start(request, call.id);
+    if (!started.accepted) {
+      this.sendToolResponse(call, { error: started.message }, FunctionResponseScheduling.WHEN_IDLE);
+    }
+  }
+
+  private sendToolResponse(
+    call: { id?: string; name?: string },
+    response: Record<string, unknown>,
+    scheduling?: FunctionResponseScheduling,
+  ): void {
+    if (this.closed || !this.session) return;
+    try {
+      this.session.sendToolResponse({
+        functionResponses: {
+          id: call.id,
+          name: call.name,
+          response,
+          ...(scheduling ? { scheduling } : {}),
+        },
+      });
+    } catch (err) {
+      console.error('[Gemini] Failed to send tool response:', err);
+    }
+  }
+
+  deliverOffloadResult(result: OffloadResult): void {
+    if (this.closed || !this.session) return;
+    const response = result.outcome === 'completed'
+      ? {
+          output: [
+            'バックエンドの思考・調査結果:',
+            result.text,
+            'この結果を会話の流れに沿って音声向けに簡潔に共有してください。話題が変わっている場合は読み上げず、必要な部分だけを文脈に織り込んでください。',
+          ].join('\n'),
+        }
+      : { error: result.text };
+    this.sendToolResponse(
+      { id: result.callId, name: OFFLOAD_TOOL_NAME },
+      response,
+      FunctionResponseScheduling.WHEN_IDLE,
+    );
   }
 
   sendAudioPcm(pcm16kMono: Buffer): void {
@@ -205,6 +320,7 @@ export class GeminiLiveSession implements RealtimeProvider {
   }
 
   close(): void {
+    this.options.offload?.cancel(undefined, 'closed');
     const abortPending = this.abortPendingConnect;
     this.abortPendingConnect = null;
     if (abortPending) {
