@@ -1012,13 +1012,19 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     button:disabled { opacity: 0.45; cursor: not-allowed; }
     #stage { flex: 1; min-height: 0; overflow: auto; --screen-strip-size: clamp(88px, 18vw, 144px); }
     #stage.screen-share-active { flex-direction: column; gap: 12px; overflow: hidden; }
+    #stage.screen-share-active.screen-share-landscape { --screen-strip-size: clamp(76px, 14vw, 112px); flex-direction: row; }
+    #stage.screen-share-active.screen-share-landscape.screen-share-compact { --screen-strip-size: clamp(56px, 10vw, 76px); }
     #screenMain { display: none; }
     #stage.screen-share-active #screenMain { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex: 1 1 auto; min-height: 0; width: 100%; }
     #screenMain .tile { width: auto; height: auto; aspect-ratio: auto; min-width: 0; min-height: 0; }
     #screenMain .tile video { object-fit: contain; transform: none; }
     #grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: auto; flex: none; max-width: 100%; }
-    #stage.screen-share-active #grid { width: 100% !important; max-width: none; height: auto; margin: 0; flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; }
+    #stage.screen-share-active #grid { width: 100%; max-width: none; height: auto; margin: 0; flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; }
     #stage.screen-share-active #grid .tile { width: var(--screen-strip-size); flex: 0 0 auto; }
+    #stage.screen-share-active #grid .tile.full-frame .media { bottom: 0; }
+    #stage.screen-share-active.screen-share-landscape #screenMain { width: auto; }
+    #stage.screen-share-active.screen-share-landscape #grid { width: var(--screen-strip-size); height: 100%; flex: 0 0 auto; flex-direction: column; overflow-x: hidden; overflow-y: auto; padding-right: 2px; padding-bottom: 0; }
+    #stage.screen-share-active.screen-share-landscape #grid .tile { width: 100%; }
     .tile { width: var(--side); aspect-ratio: 1; min-width: 0; background: var(--card); border: 2px solid var(--border); border-radius: 14px; display: grid; place-items: center; position: relative; overflow: hidden; }
     .tile.speaking { border-color: var(--ok); }
     .media { position: absolute; inset: 0; }
@@ -1303,9 +1309,24 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       grid.style.width = (columns * side + (columns - 1) * gap) + 'px';
       grid.style.setProperty('--side', side + 'px');
     }
+    function useScreenShareLandscape(stageWidth, stageHeight) {
+      return stageWidth > stageHeight && stageHeight > 0 && stageHeight < 420;
+    }
+
+    function useCompactScreenShareStrip(stageHeight) {
+      return stageHeight > 0 && stageHeight < 200;
+    }
+
+    function updateScreenShareViewportMode() {
+      const landscape = useScreenShareLandscape(width, height);
+      stage.classList.toggle('screen-share-landscape', landscape);
+      stage.classList.toggle('screen-share-compact', landscape && useCompactScreenShareStrip(height));
+    }
+
     new ResizeObserver(([entry]) => {
       width = Math.floor(entry.contentRect.width);
       height = Math.floor(entry.contentRect.height);
+      updateScreenShareViewportMode();
       layoutTiles();
     }).observe(stage);
     new MutationObserver(layoutTiles).observe(grid, { childList: true });

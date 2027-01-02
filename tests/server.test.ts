@@ -202,18 +202,32 @@ describe('Admin & Public Hono servers', () => {
     const room = await manager.createRoom({ title: 'Meeting', autoJoinAgent: false });
     const page = await (await createPublicApp(manager).request('/r/' + room.id)).text();
     const script = page.slice(page.indexOf("const stage = $('stage');"), page.indexOf('function ensureTile('));
-    const stage = { width: 1240, height: 560, classList: { contains: () => false } };
+    const stageClasses = new Set<string>();
+    const stage = {
+      width: 1240,
+      height: 560,
+      classList: {
+        contains: (name: string) => stageClasses.has(name),
+        toggle: (name: string, enabled: boolean) => {
+          if (enabled) stageClasses.add(name);
+          else stageClasses.delete(name);
+        },
+      },
+    };
     const grid = { childElementCount: 4, style: { width: '', setProperty: vi.fn() } };
     const callbacks = new Map<object, () => void>();
     class Observer {
       constructor(private callback: (entries: { contentRect: typeof stage }[]) => void) {}
       observe(element: object) { callbacks.set(element, () => this.callback([{ contentRect: stage }])); }
     }
-    runInNewContext(script, {
+    const layoutHelpers = runInNewContext(script + ';({ useScreenShareLandscape, useCompactScreenShareStrip })', {
       $: (id: string) => id === 'stage' ? stage : grid,
       getComputedStyle: () => ({ columnGap: '12px' }),
       ResizeObserver: Observer, MutationObserver: Observer,
-    });
+    }) as {
+      useScreenShareLandscape: (width: number, height: number) => boolean;
+      useCompactScreenShareStrip: (height: number) => boolean;
+    };
     callbacks.get(stage)!();
     expect(grid.style.width).toBe('560px');
     expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '274px');
@@ -232,6 +246,24 @@ describe('Admin & Public Hono servers', () => {
     callbacks.get(grid)!();
     expect(grid.style.width).toBe('319px');
     expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '319px');
+
+    expect(layoutHelpers.useScreenShareLandscape(844, 234)).toBe(true);
+    expect(layoutHelpers.useScreenShareLandscape(568, 180)).toBe(true);
+    expect(layoutHelpers.useScreenShareLandscape(844, 420)).toBe(false);
+    expect(layoutHelpers.useScreenShareLandscape(390, 500)).toBe(false);
+    expect(layoutHelpers.useCompactScreenShareStrip(180)).toBe(true);
+    expect(layoutHelpers.useCompactScreenShareStrip(200)).toBe(false);
+    Object.assign(stage, { width: 844, height: 234 });
+    callbacks.get(stage)!();
+    expect(stage.classList.contains('screen-share-landscape')).toBe(true);
+    expect(stage.classList.contains('screen-share-compact')).toBe(false);
+    Object.assign(stage, { width: 568, height: 150 });
+    callbacks.get(stage)!();
+    expect(stage.classList.contains('screen-share-compact')).toBe(true);
+    Object.assign(stage, { width: 390, height: 500 });
+    callbacks.get(stage)!();
+    expect(stage.classList.contains('screen-share-landscape')).toBe(false);
+    expect(stage.classList.contains('screen-share-compact')).toBe(false);
   });
 
   it('promotes the latest screen share to the main stage and restores the grid when it ends', async () => {
@@ -241,6 +273,36 @@ describe('Admin & Public Hono servers', () => {
     expect(page).toContain('#stage.screen-share-active #screenMain');
     expect(page).toContain('#screenMain .tile video { object-fit: contain; transform: none; }');
     expect(page).toContain('#stage.screen-share-active #grid .tile');
+    expect(page).toContain('#stage.screen-share-active.screen-share-landscape #grid');
+    expect(page).toContain('--screen-strip-size: clamp(76px, 14vw, 112px)');
+    expect(page).toContain('--screen-strip-size: clamp(56px, 10vw, 76px)');
+    expect(page).toContain('overflow-y: auto');
+
+    const landscapeStripMatch = page.match(/screen-share-landscape \{ --screen-strip-size: clamp\((\d+)px, 14vw, (\d+)px\)/);
+    const compactStripMatch = page.match(/screen-share-landscape\.screen-share-compact \{ --screen-strip-size: clamp\((\d+)px, 10vw, (\d+)px\)/);
+    expect(landscapeStripMatch).not.toBeNull();
+    expect(compactStripMatch).not.toBeNull();
+    const clampValue = (min: number, preferred: number, max: number) => Math.min(max, Math.max(min, preferred));
+    const stripSize = (viewportWidth: number, compact: boolean) => {
+      const match = (compact ? compactStripMatch : landscapeStripMatch)!;
+      return clampValue(Number(match[1]), viewportWidth * (compact ? 0.10 : 0.14), Number(match[2]));
+    };
+    const expectSharedVideoLargerThanStrip = (
+      viewportWidth: number,
+      stageWidth: number,
+      stageHeight: number,
+      compact: boolean,
+    ) => {
+      const strip = stripSize(viewportWidth, compact);
+      const mainWidth = stageWidth - strip - 12;
+      const mediaWidth = mainWidth - 8;
+      const mediaHeight = stageHeight - 40 - 8;
+      const scale = Math.min(mediaWidth / 16, mediaHeight / 9);
+      expect(16 * scale).toBeGreaterThan(strip);
+      expect(9 * scale).toBeGreaterThan(strip);
+    };
+    expectSharedVideoLargerThanStrip(844, 810, 234, false);
+    expectSharedVideoLargerThanStrip(568, 534, 120, true);
 
     class FakeElement {
       id = '';
