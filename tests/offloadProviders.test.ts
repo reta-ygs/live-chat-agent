@@ -305,8 +305,10 @@ describe('GeminiLiveSession offload tools', () => {
   it('declares non-blocking offload tools only when offload is enabled', async () => {
     await connectGemini(offloadBridge());
     const config = toolParams()?.config as {
+      inputAudioTranscription?: Record<string, unknown>;
       tools?: Array<{ functionDeclarations?: Array<{ name?: string; behavior?: string }> }>;
     };
+    expect(config.inputAudioTranscription).toEqual({});
     expect(config.tools?.[0].functionDeclarations?.map((tool) => tool.name)).toEqual([
       'offload_deep_thinking',
       'cancel_deep_thinking',
@@ -314,7 +316,8 @@ describe('GeminiLiveSession offload tools', () => {
     expect(config.tools?.[0].functionDeclarations?.[0].behavior).toBe('NON_BLOCKING');
 
     await connectGemini();
-    const disabledConfig = toolParams()?.config as { tools?: unknown };
+    const disabledConfig = toolParams()?.config as { inputAudioTranscription?: unknown; tools?: unknown };
+    expect(disabledConfig.inputAudioTranscription).toBeUndefined();
     expect(disabledConfig.tools).toBeUndefined();
   });
 
@@ -358,6 +361,12 @@ describe('GeminiLiveSession offload tools', () => {
     onmessage?.({ toolCallCancellation: { ids: ['call-1'] } });
     expect(offload.cancel).toHaveBeenCalledWith('call-1');
 
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'call-2', name: 'offload_deep_thinking', args: { request: '調べて' } }],
+      },
+    });
+    vi.mocked(offload.cancel).mockClear();
     onmessage?.({
       toolCall: {
         functionCalls: [{ id: 'cancel-call', name: 'cancel_deep_thinking', args: {} }],
@@ -470,6 +479,84 @@ describe('GeminiLiveSession offload tools', () => {
         scheduling: 'WHEN_IDLE',
       }),
     });
+  });
+
+
+  it('holds a completed result while input speech is active and cancellation prevents the stale send', async () => {
+    const offload = offloadBridge();
+    const session = await connectGemini(offload);
+    const onmessage = toolParams()?.callbacks?.onmessage;
+
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'call-1', name: 'offload_deep_thinking', args: { request: '調べて' } }],
+      },
+    });
+    onmessage?.({
+      serverContent: {
+        interimInputTranscription: { text: 'やっぱり中止して' },
+      },
+    });
+    session.deliverOffloadResult({ generation: 1, callId: 'call-1', text: '取消対象の結果', outcome: 'completed' });
+    vi.advanceTimersByTime(400);
+    expect(geminiMocks.session.sendToolResponse).not.toHaveBeenCalled();
+
+    onmessage?.({
+      serverContent: {
+        inputTranscription: { text: 'やっぱり中止して' },
+      },
+    });
+    vi.advanceTimersByTime(400);
+    expect(geminiMocks.session.sendToolResponse).not.toHaveBeenCalled();
+
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'cancel-call', name: 'cancel_deep_thinking', args: {} }],
+      },
+    });
+    vi.advanceTimersByTime(2_000);
+
+    const calls = geminiMocks.session.sendToolResponse.mock.calls.map(([payload]) => payload.functionResponses);
+    expect(calls[0]).toMatchObject({
+      id: 'call-1',
+      scheduling: 'SILENT',
+    });
+    expect(calls[1]).toMatchObject({
+      id: 'cancel-call',
+      name: 'cancel_deep_thinking',
+    });
+    expect(JSON.stringify(calls)).not.toContain('取消対象の結果');
+  });
+
+  it('does not report cancellation success after a Gemini result was already sent', async () => {
+    const offload = offloadBridge();
+    const session = await connectGemini(offload);
+    const onmessage = toolParams()?.callbacks?.onmessage;
+
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'call-1', name: 'offload_deep_thinking', args: { request: '調べて' } }],
+      },
+    });
+    session.deliverOffloadResult({ generation: 1, callId: 'call-1', text: '送信済みの結果', outcome: 'completed' });
+    vi.advanceTimersByTime(300);
+    expect(JSON.stringify(geminiMocks.session.sendToolResponse.mock.calls)).toContain('送信済みの結果');
+
+    vi.mocked(offload.cancel).mockClear();
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'cancel-call', name: 'cancel_deep_thinking', args: {} }],
+      },
+    });
+
+    expect(offload.cancel).not.toHaveBeenCalled();
+    const last = geminiMocks.session.sendToolResponse.mock.calls.at(-1)?.[0].functionResponses;
+    expect(last).toMatchObject({
+      id: 'cancel-call',
+      name: 'cancel_deep_thinking',
+    });
+    expect(last.response.error).toContain('キャンセル対象');
+    expect(JSON.stringify(last.response)).not.toContain('キャンセルしました');
   });
 
   it('returns invalid offload requests as WHEN_IDLE tool errors', async () => {

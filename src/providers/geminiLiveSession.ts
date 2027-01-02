@@ -39,6 +39,7 @@ export class GeminiLiveSession implements RealtimeProvider {
   private abortPendingConnect: ((err: Error) => void) | null = null;
   private readonly pendingOffloadCalls = new Map<string, PendingGeminiOffloadCall>();
   private modelTurnActive = false;
+  private userSpeechActive = false;
   private userInputHoldUntil = 0;
   private offloadFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -85,6 +86,7 @@ export class GeminiLiveSession implements RealtimeProvider {
           },
           ...(this.options.offload
             ? {
+                inputAudioTranscription: {},
                 tools: [
                   {
                     functionDeclarations: [
@@ -201,6 +203,8 @@ export class GeminiLiveSession implements RealtimeProvider {
   private handleMessage(message: LiveServerMessage): void {
     if (this.closed) return;
 
+    this.handleVoiceActivity(message);
+
     const cancellation = message.toolCallCancellation;
     if (cancellation?.ids?.length) {
       for (const id of cancellation.ids) {
@@ -219,8 +223,14 @@ export class GeminiLiveSession implements RealtimeProvider {
     const serverContent = message.serverContent;
     if (!serverContent) return;
 
-    if (serverContent.inputTranscription || serverContent.interimInputTranscription) {
+    if (serverContent.interimInputTranscription) {
+      this.userSpeechActive = true;
       this.holdUserInputBoundary();
+    }
+    if (serverContent.inputTranscription) {
+      this.userSpeechActive = false;
+      this.holdUserInputBoundary();
+      this.scheduleOffloadFlush();
     }
 
     if (serverContent.interrupted) {
@@ -254,6 +264,23 @@ export class GeminiLiveSession implements RealtimeProvider {
     }
   }
 
+  private handleVoiceActivity(message: LiveServerMessage): void {
+    const voiceActivity = (message as unknown as {
+      voiceActivity?: Record<string, unknown>;
+    }).voiceActivity;
+    const activityType = voiceActivity?.voiceActivityType ?? voiceActivity?.type;
+    if (activityType === 'ACTIVITY_START') {
+      this.userSpeechActive = true;
+      this.holdUserInputBoundary();
+      return;
+    }
+    if (activityType === 'ACTIVITY_END') {
+      this.userSpeechActive = false;
+      this.holdUserInputBoundary();
+      this.scheduleOffloadFlush();
+    }
+  }
+
   private handleFunctionCall(call: {
     id?: string;
     name?: string;
@@ -261,6 +288,10 @@ export class GeminiLiveSession implements RealtimeProvider {
   }): void {
     if (!this.options.offload) return;
     if (call.name === CANCEL_OFFLOAD_TOOL_NAME) {
+      if (!this.hasCancelablePendingOffloadCalls()) {
+        this.sendToolResponse(call, { error: 'キャンセル対象の進行中または保留中の思考・調査はありません。' });
+        return;
+      }
       this.options.offload.cancel();
       this.terminatePendingOffloadCalls(undefined, 'キャンセルされました。');
       this.sendToolResponse(call, { output: '進行中の思考・調査はキャンセルしました。' });
@@ -283,6 +314,12 @@ export class GeminiLiveSession implements RealtimeProvider {
         terminalSent: false,
       });
     }
+  }
+
+  private hasCancelablePendingOffloadCalls(): boolean {
+    return Array.from(this.pendingOffloadCalls.values()).some(
+      (pending) => !pending.injected && !pending.terminalSent,
+    );
   }
 
   private discardPendingOffloadCall(id: string): void {
@@ -346,7 +383,7 @@ export class GeminiLiveSession implements RealtimeProvider {
 
   private flushPendingOffloadResult(): void {
     if (this.closed || !this.session) return;
-    if (this.modelTurnActive || Date.now() < this.userInputHoldUntil) {
+    if (this.modelTurnActive || this.userSpeechActive || Date.now() < this.userInputHoldUntil) {
       this.scheduleOffloadFlush(250);
       return;
     }
@@ -393,6 +430,7 @@ export class GeminiLiveSession implements RealtimeProvider {
     this.clearOffloadFlushTimer();
     this.pendingOffloadCalls.clear();
     this.modelTurnActive = false;
+    this.userSpeechActive = false;
     this.userInputHoldUntil = 0;
   }
 
