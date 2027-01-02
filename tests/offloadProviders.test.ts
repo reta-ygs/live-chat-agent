@@ -206,6 +206,8 @@ describe('OpenAIRealtimeSession offload tools', () => {
     expect(offload.start).toHaveBeenCalledWith('発話中に確定する依頼', 'call-speaking');
     expect(sentEvents(socket).map((event) => event.type)).toEqual(['conversation.item.create']);
     socket.emit('message', JSON.stringify({ type: 'input_audio_buffer.speech_stopped' }));
+    expect(sentEvents(socket).map((event) => event.type)).toEqual(['conversation.item.create']);
+    vi.advanceTimersByTime(300);
     expect(sentEvents(socket).map((event) => event.type)).toEqual([
       'conversation.item.create',
       'response.create',

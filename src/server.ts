@@ -2,6 +2,8 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   BOT_MODES,
+  OPENAI_INTERRUPT_PRESET_INFO,
+  OPENAI_INTERRUPT_PRESETS,
   getProviderCredential,
   getVoiceOptionsForProvider,
   MODE_PRESETS,
@@ -88,6 +90,14 @@ export function createAdminApp(
       voices: Object.fromEntries(PROVIDER_OPTIONS.map(p => [p, getVoiceOptionsForProvider(p)])),
       defaultVoices: Object.fromEntries(PROVIDER_OPTIONS.map(p => [p, resolveVoiceForProvider(p, null, config)])),
       screenVisionProviders: availableProviders.filter(supportsScreenVision),
+      defaultOpenaiInterruptPreset: config.openaiInterruptPreset,
+      openaiInterruptMs: config.openaiInterruptMs,
+      openaiSemanticEagerness: config.openaiSemanticEagerness,
+      openaiInterruptPresets: OPENAI_INTERRUPT_PRESETS.map((id) => ({
+        id,
+        label: OPENAI_INTERRUPT_PRESET_INFO[id].label,
+        description: OPENAI_INTERRUPT_PRESET_INFO[id].description,
+      })),
       offload: {
         supportedProviders: PROVIDER_OPTIONS.filter(supportsOffload),
         backendCredentials: {
@@ -496,6 +506,11 @@ const ADMIN_HTML = `<!doctype html>
         <select id="mode"></select>
       </div>
     </div>
+    <div id="openaiInterruptWrap">
+      <label for="openaiInterruptPreset">OpenAI Realtime の割り込み</label>
+      <select id="openaiInterruptPreset"></select>
+      <p class="hint" id="openaiInterruptHint">短い相槌では止めず、発話が閾値以上続いたときだけ割り込む設定を既定にします。</p>
+    </div>
     <label for="customPrompt">追加プロンプト・テーマ（任意）</label>
     <textarea id="customPrompt" maxlength="12000" rows="3"></textarea>
     <label id="screenVisionLabel" class="checkbox">
@@ -581,6 +596,7 @@ const ADMIN_HTML = `<!doctype html>
       $('screenVision').disabled = !cfg.screenVisionProviders.includes(p);
       $('screenVisionLabel').hidden = $('screenVision').disabled;
       $('liveNotice').hidden = p !== 'openai-live' && p !== 'gemini-duplex';
+      $('openaiInterruptWrap').hidden = p !== 'openai';
       const offloadSupported = cfg.offload.supportedProviders.includes(p);
       $('offloadEnabledLabel').hidden = !offloadSupported;
       if (!offloadSupported) $('offloadEnabled').checked = false;
@@ -612,6 +628,11 @@ const ADMIN_HTML = `<!doctype html>
       $('mode').innerHTML = cfg.modes
         .map((m) => \`<option value="\${m.id}">\${m.label} — \${m.description}</option>\`)
         .join('');
+      $('openaiInterruptPreset').innerHTML = cfg.openaiInterruptPresets
+        .map((preset) => \`<option value="\${preset.id}">\${preset.label}\${preset.id === cfg.defaultOpenaiInterruptPreset ? '（既定）' : ''}</option>\`)
+        .join('');
+      $('openaiInterruptPreset').value = cfg.defaultOpenaiInterruptPreset;
+      $('openaiInterruptHint').textContent = '相槌で止めない: eagerness=' + cfg.openaiSemanticEagerness + '、持続発話 ' + cfg.openaiInterruptMs + 'ms で割り込みます。';
       const offloadLabels = { auto: 'フロントと同じ系統（自動）', gemini: 'Gemini', openai: 'OpenAI' };
       $('offloadProvider').innerHTML = cfg.offload.providers
         .map((v) => '<option value="' + v + '">' + offloadLabels[v] + '</option>')
@@ -680,6 +701,9 @@ const ADMIN_HTML = `<!doctype html>
           if (!a.connected) actions.push(button('一覧から削除', 'remove'));
         }
       }
+      const interruptLabel = a.provider === 'openai'
+        ? ' ・ ' + escapeText(cfg.openaiInterruptPresets.find(preset => preset.id === a.openaiInterruptPreset)?.label || a.openaiInterruptPreset)
+        : '';
       const offloadStatus = {
         idle: '待機中', thinking: '思考中', completed: '完了', error: 'エラー', cancelled: 'キャンセル',
       }[a.offloadState?.status || 'idle'];
@@ -693,7 +717,7 @@ const ADMIN_HTML = `<!doctype html>
         : '';
       return \`<div class="agent">
         <strong>\${escapeText(a.botName)}</strong> <span class="badge \${a.connected ? 'ok' : ''}">\${state}</span>
-        <div class="hint">\${escapeText(a.model)} ・ \${escapeText(a.voice)} ・ \${escapeText(cfg.modes?.find(m => m.id === a.mode)?.label || a.mode)}</div>
+        <div class="hint">\${escapeText(a.model)} ・ \${escapeText(a.voice)} ・ \${escapeText(cfg.modes?.find(m => m.id === a.mode)?.label || a.mode)}\${interruptLabel}</div>
         \${offloadLine}
         <div class="actions">\${actions.join('')}</div>
         \${a.lastError ? '<div class="error">' + escapeText(a.lastError) + '</div>' : ''}
@@ -839,6 +863,7 @@ const ADMIN_HTML = `<!doctype html>
         provider: $('provider').value,
         voice: $('voice').value,
         mode: $('mode').value,
+        openaiInterruptPreset: $('provider').value === 'openai' ? $('openaiInterruptPreset').value : undefined,
         customPrompt: $('customPrompt').value,
         enableScreenVision: !$('screenVision').disabled && $('screenVision').checked,
         listenToAgents: $('listenToAgents').checked,
@@ -857,6 +882,7 @@ const ADMIN_HTML = `<!doctype html>
       populateVoices();
       $('botName').value = settings?.botName || cfg.defaultBotName;
       $('mode').value = settings?.mode || 'casual';
+      $('openaiInterruptPreset').value = settings?.openaiInterruptPreset || cfg.defaultOpenaiInterruptPreset;
       if (settings?.voice) $('voice').value = settings.voice;
       $('screenVision').checked = settings?.enableScreenVision === true;
       $('listenToAgents').checked = settings?.listenToAgents === true;
@@ -1092,8 +1118,21 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     button.danger { background: var(--danger); }
     button.active { background: var(--ok); color: #0b110d; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
-    #stage { flex: 1; min-height: 0; overflow: auto; }
+    #stage { flex: 1; min-height: 0; overflow: auto; --screen-strip-size: clamp(88px, 18vw, 144px); }
+    #stage.screen-share-active { flex-direction: column; gap: 12px; overflow: hidden; }
+    #stage.screen-share-active.screen-share-landscape { --screen-strip-size: clamp(76px, 14vw, 112px); flex-direction: row; }
+    #stage.screen-share-active.screen-share-landscape.screen-share-compact { --screen-strip-size: clamp(56px, 10vw, 76px); }
+    #screenMain { display: none; }
+    #stage.screen-share-active #screenMain { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex: 1 1 auto; min-height: 0; width: 100%; }
+    #screenMain .tile { width: auto; height: auto; aspect-ratio: auto; min-width: 0; min-height: 0; }
+    #screenMain .tile video { object-fit: contain; transform: none; }
     #grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: auto; flex: none; max-width: 100%; }
+    #stage.screen-share-active #grid { width: 100%; max-width: none; height: auto; margin: 0; flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; }
+    #stage.screen-share-active #grid .tile { width: var(--screen-strip-size); flex: 0 0 auto; }
+    #stage.screen-share-active #grid .tile.full-frame .media { bottom: 0; }
+    #stage.screen-share-active.screen-share-landscape #screenMain { width: auto; }
+    #stage.screen-share-active.screen-share-landscape #grid { width: var(--screen-strip-size); height: 100%; flex: 0 0 auto; flex-direction: column; overflow-x: hidden; overflow-y: auto; padding-right: 2px; padding-bottom: 0; }
+    #stage.screen-share-active.screen-share-landscape #grid .tile { width: 100%; }
     .tile { width: var(--side); aspect-ratio: 1; min-width: 0; background: var(--card); border: 2px solid var(--border); border-radius: 14px; display: grid; place-items: center; position: relative; overflow: hidden; }
     .tile.speaking { border-color: var(--ok); }
     .media { position: absolute; inset: 0; }
@@ -1124,7 +1163,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       <div id="error" class="error"></div>
     </div>
 
-    <div id="stage" style="display:none;"><div id="grid"></div></div>
+    <div id="stage" style="display:none;"><div id="screenMain"></div><div id="grid"></div></div>
     <div id="audioContainer" style="display:none;"></div>
   </main>
 
@@ -1349,10 +1388,15 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     }
 
     const stage = $('stage');
+    const screenMain = $('screenMain');
     const grid = $('grid');
     let width = 0;
     let height = 0;
     function layoutTiles() {
+      if (stage.classList.contains('screen-share-active')) {
+        grid.style.width = '';
+        return;
+      }
       const count = grid.childElementCount;
       if (!count || !width || !height) return;
 
@@ -1373,14 +1417,47 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       grid.style.width = (columns * side + (columns - 1) * gap) + 'px';
       grid.style.setProperty('--side', side + 'px');
     }
+    function useScreenShareLandscape(stageWidth, stageHeight) {
+      return stageWidth > stageHeight && stageHeight > 0 && stageHeight < 420;
+    }
+
+    function useCompactScreenShareStrip(stageHeight) {
+      return stageHeight > 0 && stageHeight < 200;
+    }
+
+    function updateScreenShareViewportMode() {
+      const landscape = useScreenShareLandscape(width, height);
+      stage.classList.toggle('screen-share-landscape', landscape);
+      stage.classList.toggle('screen-share-compact', landscape && useCompactScreenShareStrip(height));
+    }
+
     new ResizeObserver(([entry]) => {
       width = Math.floor(entry.contentRect.width);
       height = Math.floor(entry.contentRect.height);
+      updateScreenShareViewportMode();
       layoutTiles();
     }).observe(stage);
     new MutationObserver(layoutTiles).observe(grid, { childList: true });
 
-    function ensureTile(identity, label, fullFrame = false) {
+    let screenShareSequence = 0;
+
+    function updateScreenShareLayout() {
+      const screenTiles = Array.from(stage.querySelectorAll('.tile.screen-share'));
+      const featured = screenTiles.reduce((latest, tile) => {
+        if (!latest) return tile;
+        return Number(tile.dataset.screenOrder || 0) > Number(latest.dataset.screenOrder || 0) ? tile : latest;
+      }, null);
+      screenTiles.forEach((tile) => {
+        const isFeatured = tile === featured;
+        tile.classList.toggle('featured-screen', isFeatured);
+        const parent = isFeatured ? screenMain : grid;
+        if (tile.parentElement !== parent) parent.appendChild(tile);
+      });
+      stage.classList.toggle('screen-share-active', Boolean(featured));
+      layoutTiles();
+    }
+
+    function ensureTile(identity, label, fullFrame = false, isScreen = false) {
       let tile = document.getElementById('tile-' + identity);
       if (!tile) {
         tile = document.createElement('div');
@@ -1389,15 +1466,23 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         tile.innerHTML = '<div class="media"></div><div class="tile-name"></div>';
         grid.appendChild(tile);
       }
+      tile.classList.toggle('screen-share', isScreen);
+      if (isScreen) {
+        tile.dataset.screenOrder = String(++screenShareSequence);
+      }
       const name = tile.querySelector('.tile-name');
       name.textContent = label || identity;
       name.title = name.textContent;
+      if (isScreen) updateScreenShareLayout();
       return tile;
     }
 
     function removeTile(identity) {
       const tile = document.getElementById('tile-' + identity);
-      if (tile) tile.remove();
+      if (!tile) return;
+      const wasScreen = tile.classList.contains('screen-share');
+      tile.remove();
+      if (wasScreen) updateScreenShareLayout();
     }
 
     function cameraFacingMode(track) {
@@ -1457,6 +1542,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
               isScreen ? participant.identity + '-screen' : participant.identity,
               (participant.name || participant.identity) + (isScreen ? ' (画面共有)' : ''),
               isScreen,
+              isScreen,
             );
             const media = tile.querySelector('.media');
             media.innerHTML = '';
@@ -1476,6 +1562,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
               isScreen ? participant.identity + '-screen' : participant.identity,
               (participant.name || participant.identity) + (isScreen ? ' (画面共有・あなた)' : ' (あなた)'),
               true,
+              isScreen,
             );
             const media = tile.querySelector('.media');
             media.innerHTML = '';
@@ -1516,6 +1603,8 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
           $('controls').style.display = 'none';
           stage.style.display = 'none';
           grid.replaceChildren();
+          screenMain.replaceChildren();
+          updateScreenShareLayout();
           $('joinCard').style.display = 'block';
           $('joinBtn').disabled = false;
         });

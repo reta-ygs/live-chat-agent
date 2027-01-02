@@ -66,7 +66,14 @@ describe('Admin & Public Hono servers', () => {
       voices: { 'openai-live': ['harema', 'shida'] },
       defaultVoices: { 'openai-live': 'harema', openai: 'marin' },
       screenVisionProviders: ['gemini', 'gemini-duplex'],
+      defaultOpenaiInterruptPreset: 'backchannel',
+      openaiInterruptMs: 800,
+      openaiSemanticEagerness: 'low',
     });
+    expect(options.openaiInterruptPresets).toEqual([
+      expect.objectContaining({ id: 'backchannel' }),
+      expect.objectContaining({ id: 'immediate' }),
+    ]);
     const response = await app.request('/api/rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -83,6 +90,21 @@ describe('Admin & Public Hono servers', () => {
     expect(() => manager.setScreenVision(room.id, true)).toThrow('video');
     expect(manager.listRooms()[0].screenVisionEnabled).toBe(false);
     await expect(rooms.createRoom({ provider: 'openai-live', autoJoinAgent: false })).rejects.toThrow('API key');
+  });
+
+  it('stores and validates the OpenAI Realtime interruption preset per agent', async () => {
+    const both = { ...config, openaiCredential: 'test-openai-key' };
+    const manager = new RoomManager(both);
+    const room = await manager.createRoom({
+      provider: 'openai', autoJoinAgent: false, openaiInterruptPreset: 'immediate',
+    });
+    expect(room).toMatchObject({ provider: 'openai', openaiInterruptPreset: 'immediate' });
+
+    const defaultRoom = await manager.createRoom({ provider: 'openai', autoJoinAgent: false });
+    expect(defaultRoom.openaiInterruptPreset).toBe('backchannel');
+    await expect(manager.createRoom({
+      provider: 'openai', autoJoinAgent: false, openaiInterruptPreset: 'unexpected' as never,
+    })).rejects.toThrow('Invalid OpenAI interruption preset');
   });
 
   it('switches Japanese voices and restores screen controls when returning to Gemini', async () => {
@@ -127,6 +149,7 @@ describe('Admin & Public Hono servers', () => {
     expect(elements.offloadEnabledLabel.hidden).toBe(true);
     expect(elements.offloadSettings.hidden).toBe(true);
     expect(liveNotice.hidden).toBe(false);
+    expect(elements.openaiInterruptWrap.hidden).toBe(true);
     expect(voice.value).toBe('harema');
     expect(voice.innerHTML).toContain('shida');
     voice.value = 'shida';
@@ -142,6 +165,12 @@ describe('Admin & Public Hono servers', () => {
     }]);
     await window.invitePreset('another-room', 0, 1);
     expect(payloads[2]).toMatchObject(['/api/rooms/another-room/agents', { provider: 'openai-live', voice: 'shida' }]);
+    provider.value = 'openai';
+    change();
+    expect(elements.openaiInterruptWrap.hidden).toBe(false);
+    expect(elements.openaiInterruptPreset.innerHTML).toContain('相槌で止めない');
+    expect(elements.openaiInterruptPreset.value).toBe('backchannel');
+    elements.openaiInterruptPreset.value = 'immediate';
     provider.value = 'gemini';
     change();
     expect(screenVisionLabel.hidden).toBe(false);
@@ -235,18 +264,32 @@ describe('Admin & Public Hono servers', () => {
     const room = await manager.createRoom({ title: 'Meeting', autoJoinAgent: false });
     const page = await (await createPublicApp(manager).request('/r/' + room.id)).text();
     const script = page.slice(page.indexOf("const stage = $('stage');"), page.indexOf('function ensureTile('));
-    const stage = { width: 1240, height: 560 };
+    const stageClasses = new Set<string>();
+    const stage = {
+      width: 1240,
+      height: 560,
+      classList: {
+        contains: (name: string) => stageClasses.has(name),
+        toggle: (name: string, enabled: boolean) => {
+          if (enabled) stageClasses.add(name);
+          else stageClasses.delete(name);
+        },
+      },
+    };
     const grid = { childElementCount: 4, style: { width: '', setProperty: vi.fn() } };
     const callbacks = new Map<object, () => void>();
     class Observer {
       constructor(private callback: (entries: { contentRect: typeof stage }[]) => void) {}
       observe(element: object) { callbacks.set(element, () => this.callback([{ contentRect: stage }])); }
     }
-    runInNewContext(script, {
+    const layoutHelpers = runInNewContext(script + ';({ useScreenShareLandscape, useCompactScreenShareStrip })', {
       $: (id: string) => id === 'stage' ? stage : grid,
       getComputedStyle: () => ({ columnGap: '12px' }),
       ResizeObserver: Observer, MutationObserver: Observer,
-    });
+    }) as {
+      useScreenShareLandscape: (width: number, height: number) => boolean;
+      useCompactScreenShareStrip: (height: number) => boolean;
+    };
     callbacks.get(stage)!();
     expect(grid.style.width).toBe('560px');
     expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '274px');
@@ -265,6 +308,189 @@ describe('Admin & Public Hono servers', () => {
     callbacks.get(grid)!();
     expect(grid.style.width).toBe('319px');
     expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '319px');
+
+    expect(layoutHelpers.useScreenShareLandscape(844, 234)).toBe(true);
+    expect(layoutHelpers.useScreenShareLandscape(568, 180)).toBe(true);
+    expect(layoutHelpers.useScreenShareLandscape(844, 420)).toBe(false);
+    expect(layoutHelpers.useScreenShareLandscape(390, 500)).toBe(false);
+    expect(layoutHelpers.useCompactScreenShareStrip(180)).toBe(true);
+    expect(layoutHelpers.useCompactScreenShareStrip(200)).toBe(false);
+    Object.assign(stage, { width: 844, height: 234 });
+    callbacks.get(stage)!();
+    expect(stage.classList.contains('screen-share-landscape')).toBe(true);
+    expect(stage.classList.contains('screen-share-compact')).toBe(false);
+    Object.assign(stage, { width: 568, height: 150 });
+    callbacks.get(stage)!();
+    expect(stage.classList.contains('screen-share-compact')).toBe(true);
+    Object.assign(stage, { width: 390, height: 500 });
+    callbacks.get(stage)!();
+    expect(stage.classList.contains('screen-share-landscape')).toBe(false);
+    expect(stage.classList.contains('screen-share-compact')).toBe(false);
+  });
+
+  it('promotes the latest screen share to the main stage and restores the grid when it ends', async () => {
+    const manager = new RoomManager(config);
+    const room = await manager.createRoom({ title: 'Screen layout', autoJoinAgent: false });
+    const page = await (await createPublicApp(manager).request('/r/' + room.id)).text();
+    expect(page).toContain('#stage.screen-share-active #screenMain');
+    expect(page).toContain('#screenMain .tile video { object-fit: contain; transform: none; }');
+    expect(page).toContain('#stage.screen-share-active #grid .tile');
+    expect(page).toContain('#stage.screen-share-active.screen-share-landscape #grid');
+    expect(page).toContain('--screen-strip-size: clamp(76px, 14vw, 112px)');
+    expect(page).toContain('--screen-strip-size: clamp(56px, 10vw, 76px)');
+    expect(page).toContain('overflow-y: auto');
+
+    const landscapeStripMatch = page.match(/screen-share-landscape \{ --screen-strip-size: clamp\((\d+)px, 14vw, (\d+)px\)/);
+    const compactStripMatch = page.match(/screen-share-landscape\.screen-share-compact \{ --screen-strip-size: clamp\((\d+)px, 10vw, (\d+)px\)/);
+    expect(landscapeStripMatch).not.toBeNull();
+    expect(compactStripMatch).not.toBeNull();
+    const clampValue = (min: number, preferred: number, max: number) => Math.min(max, Math.max(min, preferred));
+    const stripSize = (viewportWidth: number, compact: boolean) => {
+      const match = (compact ? compactStripMatch : landscapeStripMatch)!;
+      return clampValue(Number(match[1]), viewportWidth * (compact ? 0.10 : 0.14), Number(match[2]));
+    };
+    const expectSharedVideoLargerThanStrip = (
+      viewportWidth: number,
+      stageWidth: number,
+      stageHeight: number,
+      compact: boolean,
+    ) => {
+      const strip = stripSize(viewportWidth, compact);
+      const mainWidth = stageWidth - strip - 12;
+      const mediaWidth = mainWidth - 8;
+      const mediaHeight = stageHeight - 40 - 8;
+      const scale = Math.min(mediaWidth / 16, mediaHeight / 9);
+      expect(16 * scale).toBeGreaterThan(strip);
+      expect(9 * scale).toBeGreaterThan(strip);
+    };
+    expectSharedVideoLargerThanStrip(844, 810, 234, false);
+    expectSharedVideoLargerThanStrip(568, 534, 120, true);
+
+    class FakeElement {
+      id = '';
+      dataset: Record<string, string> = {};
+      parentElement: FakeElement | null = null;
+      children: FakeElement[] = [];
+      textContent = '';
+      title = '';
+      classes = new Set<string>();
+      style = { width: '', setProperty: vi.fn() };
+      classList = {
+        add: (...names: string[]) => names.forEach((name) => this.classes.add(name)),
+        remove: (...names: string[]) => names.forEach((name) => this.classes.delete(name)),
+        toggle: (name: string, force?: boolean) => {
+          const enabled = force ?? !this.classes.has(name);
+          if (enabled) this.classes.add(name);
+          else this.classes.delete(name);
+          return enabled;
+        },
+        contains: (name: string) => this.classes.has(name),
+      };
+
+      set className(value: string) {
+        this.classes = new Set(value.split(/\s+/).filter(Boolean));
+      }
+
+      set innerHTML(value: string) {
+        this.children = [];
+        if (value.includes('media') && value.includes('tile-name')) {
+          const media = new FakeElement();
+          media.classList.add('media');
+          const name = new FakeElement();
+          name.classList.add('tile-name');
+          this.appendChild(media);
+          this.appendChild(name);
+        }
+      }
+
+      get childElementCount() {
+        return this.children.length;
+      }
+
+      appendChild(child: FakeElement) {
+        if (child.parentElement) {
+          child.parentElement.children = child.parentElement.children.filter((item) => item !== child);
+        }
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      }
+
+      remove() {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter((item) => item !== this);
+        this.parentElement = null;
+      }
+
+      querySelector(selector: string) {
+        return this.querySelectorAll(selector)[0] ?? null;
+      }
+
+      querySelectorAll(selector: string) {
+        const wanted = selector.split('.').filter(Boolean);
+        const matches: FakeElement[] = [];
+        const visit = (element: FakeElement) => {
+          for (const child of element.children) {
+            if (wanted.every((name) => child.classes.has(name))) matches.push(child);
+            visit(child);
+          }
+        };
+        visit(this);
+        return matches;
+      }
+    }
+
+    const stage = new FakeElement();
+    const screenMain = new FakeElement();
+    const grid = new FakeElement();
+    stage.appendChild(screenMain);
+    stage.appendChild(grid);
+    const created: FakeElement[] = [];
+    const document = {
+      createElement: () => {
+        const element = new FakeElement();
+        created.push(element);
+        return element;
+      },
+      getElementById: (id: string) => created.find((element) => element.id === id) ?? null,
+    };
+    const layoutTiles = vi.fn();
+    const start = page.indexOf('    let screenShareSequence = 0;');
+    const end = page.indexOf('    function cameraFacingMode', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const helpers = runInNewContext(
+      page.slice(start, end) + ';({ ensureTile, removeTile })',
+      { document, stage, screenMain, grid, layoutTiles },
+    ) as {
+      ensureTile: (identity: string, label: string, fullFrame?: boolean, isScreen?: boolean) => FakeElement;
+      removeTile: (identity: string) => void;
+    };
+
+    const firstShare = helpers.ensureTile('alice-screen', 'Alice (画面共有)', true, true);
+    expect(firstShare.classList.contains('screen-share')).toBe(true);
+    expect(firstShare.classList.contains('featured-screen')).toBe(true);
+    expect(firstShare.parentElement).toBe(screenMain);
+    expect(stage.classList.contains('screen-share-active')).toBe(true);
+
+    const cameraTile = helpers.ensureTile('alice', 'Alice');
+    expect(cameraTile.classList.contains('screen-share')).toBe(false);
+    expect(cameraTile.parentElement).toBe(grid);
+
+    const secondShare = helpers.ensureTile('bob-screen', 'Bob (画面共有)', true, true);
+    expect(secondShare.parentElement).toBe(screenMain);
+    expect(secondShare.classList.contains('featured-screen')).toBe(true);
+    expect(firstShare.parentElement).toBe(grid);
+    expect(firstShare.classList.contains('featured-screen')).toBe(false);
+
+    helpers.removeTile('bob-screen');
+    expect(firstShare.parentElement).toBe(screenMain);
+    expect(firstShare.classList.contains('featured-screen')).toBe(true);
+    expect(stage.classList.contains('screen-share-active')).toBe(true);
+
+    helpers.removeTile('alice-screen');
+    expect(stage.classList.contains('screen-share-active')).toBe(false);
+    expect(layoutTiles).toHaveBeenCalled();
   });
 
   it('mirrors the local self-view only for front or default cameras', async () => {

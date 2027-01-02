@@ -6,6 +6,7 @@ import {
   getProviderCredential,
   getModelForProvider,
   isBotMode,
+  isOpenAIInterruptPreset,
   isRecordingFormat,
   isVoiceProvider,
   normalizeOffloadSettings,
@@ -15,6 +16,7 @@ import {
   supportsTextInput,
   type AppConfig,
   type BotMode,
+  type OpenAIInterruptPreset,
   type RecordingFormat,
   type OffloadSettings,
   type VoiceName,
@@ -46,6 +48,7 @@ const FINISH_TIMEOUT_MS = 90_000;
 export interface AgentRequest {
   listenToAgents?: boolean;
   provider?: VoiceProvider;
+  openaiInterruptPreset?: OpenAIInterruptPreset;
   voice?: string;
   mode?: BotMode;
   botName?: string;
@@ -89,6 +92,7 @@ export interface RoomSummary {
   joinUrl: string;
   createdAt: string;
   provider: VoiceProvider;
+  openaiInterruptPreset: OpenAIInterruptPreset;
   model: string;
   voice: VoiceName;
   mode: BotMode;
@@ -106,6 +110,7 @@ export interface RoomSummary {
 
 interface AgentSettings {
   provider: VoiceProvider;
+  openaiInterruptPreset: OpenAIInterruptPreset;
   model: string;
   voice: VoiceName;
   mode: BotMode;
@@ -289,13 +294,17 @@ export class RoomManager {
       throw new Error(`API key for provider "${provider}" is not configured.`);
     }
     if (req.mode !== undefined && !isBotMode(req.mode)) throw new Error('Invalid mode.');
+    if (req.openaiInterruptPreset !== undefined && !isOpenAIInterruptPreset(req.openaiInterruptPreset)) {
+      throw new Error('Invalid OpenAI interruption preset.');
+    }
     const voice = resolveVoiceForProvider(provider, req.voice, this.config);
     if (req.voice !== undefined && req.voice !== voice) throw new Error('Invalid voice.');
     const botName = req.botName?.trim() || this.config.defaultBotName;
     const customPrompt = req.customPrompt?.trim() || undefined;
     if (botName.length > 80 || (customPrompt?.length ?? 0) > 12000) throw new Error('Agent settings too long.');
     return {
-      provider, model: getModelForProvider(provider, this.config), voice,
+      provider, openaiInterruptPreset: req.openaiInterruptPreset ?? this.config.openaiInterruptPreset,
+      model: getModelForProvider(provider, this.config), voice,
       mode: req.mode ?? 'casual', botName, customPrompt,
       enableScreenVision: supportsScreenVision(provider) && req.enableScreenVision === true,
       listenToAgents: req.listenToAgents === true,
@@ -452,13 +461,14 @@ export class RoomManager {
         allowInterruption: this.config.allowInterruption,
         silenceDurationMs: this.config.silenceDurationMs,
         prefixPaddingMs: this.config.prefixPaddingMs,
+        openaiInterruptPreset: slot.openaiInterruptPreset,
+        openaiInterruptMs: this.config.openaiInterruptMs,
+        openaiSemanticEagerness: this.config.openaiSemanticEagerness,
         offload: offloadBridge,
         onAudio: (pcm24k) => {
           agentSession?.enqueuePcm24k(pcm24k);
         },
-        onInterrupted: () => {
-          agentSession?.interruptPlayback();
-        },
+        onInterrupted: () => agentSession?.interruptPlayback(),
         onError: (err) => {
           if (
             this.rooms.get(id) === room &&
@@ -960,7 +970,8 @@ export class RoomManager {
 
   private toSummary(room: ManagedRoom): RoomSummary {
     const agents: AgentSummary[] = Array.from(room.agents.values(), slot => ({
-      id: slot.id, provider: slot.provider, model: slot.model, voice: slot.voice, mode: slot.mode,
+      id: slot.id, provider: slot.provider, openaiInterruptPreset: slot.openaiInterruptPreset,
+      model: slot.model, voice: slot.voice, mode: slot.mode,
       botName: slot.botName, customPrompt: slot.customPrompt, listenToAgents: slot.listenToAgents,
       connected: !!slot.agent, joining: !!slot.pendingJoin, leaving: !!slot.stopping,
       muted: slot.muted, enableScreenVision: slot.enableScreenVision, lastError: slot.lastError,
@@ -977,6 +988,7 @@ export class RoomManager {
       joinUrl: `${this.config.publicBaseUrl}/r/${room.id}`,
       createdAt: room.createdAt,
       provider: first.provider,
+      openaiInterruptPreset: first.openaiInterruptPreset,
       model: first.model,
       voice: first.voice,
       mode: first.mode,
