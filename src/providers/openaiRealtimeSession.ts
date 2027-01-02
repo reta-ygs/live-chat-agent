@@ -1,4 +1,9 @@
 import WebSocket, { type RawData } from 'ws';
+import {
+  CANCEL_OFFLOAD_TOOL_NAME,
+  OFFLOAD_TOOL_NAME,
+  type OffloadResult,
+} from '../offload/types.js';
 import type { RealtimeProvider, RealtimeProviderOptions } from './types.js';
 
 const OPENAI_REALTIME_URL = 'wss://api.openai.com/v1/realtime';
@@ -8,14 +13,24 @@ const INPUT_RMS_THRESHOLD = 330;
 const INPUT_GAP_RESET_MS = 160;
 const OUTPUT_SAMPLE_RATE = 24000;
 
+interface PendingOffloadFunctionCall {
+  callId: string;
+  request: string;
+  cancel: boolean;
+}
+
 interface OpenAIRealtimeServerEvent {
   type?: string;
   delta?: string;
+  arguments?: string;
+  call_id?: string;
+  name?: string;
   response_id?: string;
   item_id?: string;
   content_index?: number;
   response?: {
     id?: string;
+    status?: string;
   };
   error?: {
     message?: string;
@@ -44,6 +59,13 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
   private sustainedVoicedMs = 0;
   private sustainedInterruptTriggered = false;
   private lastInputAudioAt = 0;
+  private userSpeaking = false;
+  private responseCreatePending = false;
+  private responseCreateQueued = false;
+  private responseCreateTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly pendingFunctionCalls = new Map<string, PendingOffloadFunctionCall[]>();
+  private pendingOffload: OffloadResult | null = null;
+  private offloadFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: RealtimeProviderOptions) {
     this.options = options;
@@ -108,6 +130,38 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
                 voice: this.options.voice,
               },
             },
+            ...(this.options.offload
+              ? {
+                  tools: [
+                    {
+                      type: 'function',
+                      name: OFFLOAD_TOOL_NAME,
+                      description:
+                        '深い推論、複雑な比較検討、最新情報の調査が必要なときに、バックエンド LLM へ非同期で依頼する。会話は継続すること。',
+                      parameters: {
+                        type: 'object',
+                        properties: {
+                          request: {
+                            type: 'string',
+                            description: 'バックエンドで検討・調査する論点と必要なコンテキスト。',
+                          },
+                        },
+                        required: ['request'],
+                      },
+                    },
+                    {
+                      type: 'function',
+                      name: CANCEL_OFFLOAD_TOOL_NAME,
+                      description: '話題が変わった、またはユーザーが中止を求めたときに、進行中の思考オフロードをキャンセルする。',
+                      parameters: {
+                        type: 'object',
+                        properties: {},
+                      },
+                    },
+                  ],
+                  tool_choice: 'auto',
+                }
+              : {}),
           },
         });
       });
@@ -127,6 +181,8 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
         }
 
         if (event.type === 'error') {
+          this.responseCreatePending = false;
+          this.scheduleOffloadFlush();
           const message = event.error?.message || 'Unknown OpenAI Realtime error';
           console.error('[OpenAI] Realtime session error:', event.error ?? event);
           this.options.onError?.(event.error ?? event);
@@ -148,7 +204,9 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
       });
 
       ws.on('close', (code: number, reasonBuf: Buffer) => {
+        this.options.offload?.cancel(undefined, 'closed');
         this.resetSpeechMeasurement();
+        this.clearOffloadRuntimeState();
         const reasonText = reasonBuf.toString() || 'none';
         const reason = `code=${code} reason=${reasonText}`;
         console.log(`[OpenAI] Realtime session closed (${reason})`);
@@ -267,6 +325,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
   private handleEvent(event: OpenAIRealtimeServerEvent): void {
     switch (event.type) {
       case 'response.created': {
+        this.responseCreatePending = false;
         this.responseActive = true;
         this.activeResponseId = this.responseIdOf(event);
         return;
@@ -279,6 +338,13 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
           this.responseActive = false;
           this.activeResponseId = undefined;
         }
+        if (event.type === 'response.done') {
+          this.dispatchCompletedFunctionCalls(event);
+        } else {
+          this.discardPendingFunctionCalls(event);
+        }
+        this.flushQueuedResponseCreate();
+        this.scheduleOffloadFlush();
         return;
       }
       case 'response.output_audio.delta':
@@ -307,6 +373,8 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
         return;
       }
       case 'input_audio_buffer.speech_started': {
+        this.userSpeaking = true;
+        this.clearOffloadFlushTimer();
         if (!this.options.allowInterruption) return;
         if (this.interruptPreset() === 'immediate') {
           this.interruptResponse(false);
@@ -319,10 +387,189 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
         return;
       }
       case 'input_audio_buffer.speech_stopped': {
+        this.userSpeaking = false;
         this.resetSpeechMeasurement();
+        this.scheduleQueuedResponseCreateFlush();
+        this.scheduleOffloadFlush();
+        return;
+      }
+      case 'response.function_call_arguments.done': {
+        this.handleFunctionCallDone(event);
         return;
       }
     }
+  }
+
+  private handleFunctionCallDone(event: OpenAIRealtimeServerEvent): void {
+    if (!this.options.offload || !event.call_id || !event.response_id) return;
+
+    const cancel = this.isCancelToolCall(event);
+    if (!cancel && !this.isOffloadToolCall(event)) return;
+    let request = '';
+    if (!cancel) {
+      try {
+        const args = event.arguments ? JSON.parse(event.arguments) as { request?: unknown } : {};
+        request = typeof args.request === 'string' ? args.request : '';
+      } catch {
+        request = '';
+      }
+    }
+    const pending = this.pendingFunctionCalls.get(event.response_id) ?? [];
+    pending.push({ callId: event.call_id, request, cancel });
+    this.pendingFunctionCalls.set(event.response_id, pending);
+  }
+
+  private dispatchCompletedFunctionCalls(event: OpenAIRealtimeServerEvent): void {
+    const responseId = this.responseIdOf(event);
+    if (!responseId) return;
+    const pending = this.pendingFunctionCalls.get(responseId);
+    this.pendingFunctionCalls.delete(responseId);
+    if (!pending?.length || event.response?.status !== 'completed') return;
+
+    for (const call of pending) {
+      this.executeFunctionCall(call);
+    }
+    this.requestResponse();
+  }
+
+  private discardPendingFunctionCalls(event: OpenAIRealtimeServerEvent): void {
+    const responseId = this.responseIdOf(event);
+    if (responseId) this.pendingFunctionCalls.delete(responseId);
+  }
+
+  private executeFunctionCall(call: PendingOffloadFunctionCall): void {
+    if (!this.options.offload) return;
+    if (call.cancel) {
+      this.pendingOffload = null;
+      this.options.offload.cancel();
+      this.sendFunctionOutput(call.callId, {
+        status: 'cancelled',
+        message: '進行中の思考・調査はキャンセルしました。',
+      });
+      return;
+    }
+
+    this.pendingOffload = null;
+    const started = this.options.offload.start(call.request, call.callId);
+    this.sendFunctionOutput(call.callId, {
+      status: started.accepted ? 'accepted' : 'error',
+      message: started.message,
+    });
+  }
+
+  private isOffloadToolCall(event: OpenAIRealtimeServerEvent): boolean {
+    return this.eventName(event) === OFFLOAD_TOOL_NAME;
+  }
+
+  private isCancelToolCall(event: OpenAIRealtimeServerEvent): boolean {
+    return this.eventName(event) === CANCEL_OFFLOAD_TOOL_NAME;
+  }
+
+  private eventName(event: OpenAIRealtimeServerEvent): string {
+    return event.name ?? '';
+  }
+
+  private sendFunctionOutput(callId: string, output: Record<string, unknown>): void {
+    this.sendEvent({
+      type: 'conversation.item.create',
+      item: {
+        type: 'function_call_output',
+        call_id: callId,
+        output: JSON.stringify(output),
+      },
+    });
+  }
+
+  deliverOffloadResult(result: OffloadResult): void {
+    if (this.closed) return;
+    if (this.pendingOffload && this.pendingOffload.generation > result.generation) return;
+    this.pendingOffload = result;
+    this.scheduleOffloadFlush(0);
+  }
+
+  private scheduleOffloadFlush(delayMs = 300): void {
+    if (!this.pendingOffload || this.closed) return;
+    this.clearOffloadFlushTimer();
+    this.offloadFlushTimer = setTimeout(() => {
+      this.offloadFlushTimer = null;
+      this.flushOffloadResult();
+    }, delayMs);
+  }
+
+  private flushOffloadResult(): void {
+    if (!this.pendingOffload || this.closed || this.userSpeaking || this.responseActive || this.responseCreatePending || !this.isOpen()) return;
+    const result = this.pendingOffload;
+    this.pendingOffload = null;
+    const text = result.outcome === 'completed'
+      ? [
+          '内部システム通知: バックエンドの思考・調査が完了しました。',
+          result.text,
+          'この結果を、会話の流れを遮らない自然なタイミングで、音声向けに簡潔に共有してください。話題が変わっている場合は読み上げず、必要な部分だけを文脈に織り込んでください。',
+        ].join('\n')
+      : [
+          '内部システム通知: バックエンドの思考・調査に失敗しました。',
+          result.text,
+          '必要に応じて、調査できなかったことだけを自然かつ簡潔に伝えてください。',
+        ].join('\n');
+    this.sendEvent({
+      type: 'conversation.item.create',
+      item: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text }],
+      },
+    });
+    this.requestResponse();
+  }
+
+  private requestResponse(): void {
+    if (!this.isOpen()) return;
+    if (this.userSpeaking || this.responseActive || this.responseCreatePending) {
+      this.responseCreateQueued = true;
+      return;
+    }
+    this.sendResponseCreateNow();
+  }
+
+  private flushQueuedResponseCreate(): void {
+    if (!this.responseCreateQueued || this.userSpeaking || this.responseActive || this.responseCreatePending || !this.isOpen()) return;
+    this.responseCreateQueued = false;
+    this.sendResponseCreateNow();
+  }
+
+  private scheduleQueuedResponseCreateFlush(delayMs = 300): void {
+    if (!this.responseCreateQueued || this.closed) return;
+    if (this.responseCreateTimer) clearTimeout(this.responseCreateTimer);
+    this.responseCreateTimer = setTimeout(() => {
+      this.responseCreateTimer = null;
+      this.flushQueuedResponseCreate();
+    }, delayMs);
+  }
+
+  private sendResponseCreateNow(): void {
+    if (!this.isOpen()) return;
+    this.responseCreatePending = true;
+    this.sendEvent({ type: 'response.create' });
+  }
+
+  private clearOffloadFlushTimer(): void {
+    if (this.offloadFlushTimer) {
+      clearTimeout(this.offloadFlushTimer);
+      this.offloadFlushTimer = null;
+    }
+  }
+
+  private clearOffloadRuntimeState(): void {
+    this.clearOffloadFlushTimer();
+    if (this.responseCreateTimer) {
+      clearTimeout(this.responseCreateTimer);
+      this.responseCreateTimer = null;
+    }
+    this.pendingOffload = null;
+    this.responseCreatePending = false;
+    this.responseCreateQueued = false;
+    this.pendingFunctionCalls.clear();
+    this.userSpeaking = false;
   }
 
   private sendEvent(payload: Record<string, unknown>): void {
@@ -355,14 +602,14 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
         content: [{ type: 'input_text', text }],
       },
     });
-    this.sendEvent({
-      type: 'response.create',
-    });
+    this.sendResponseCreateNow();
   }
 
   close(): void {
     if (this.closed) return;
+    this.options.offload?.cancel(undefined, 'closed');
     this.resetSpeechMeasurement();
+    this.clearOffloadRuntimeState();
     this.closed = true;
     this.ready = false;
     try {

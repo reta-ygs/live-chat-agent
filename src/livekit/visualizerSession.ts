@@ -57,7 +57,7 @@ export class LiveKitVisualizerSession {
       (track: RemoteTrack, publication: RemoteTrackPublication, participant: RemoteParticipant) => {
         if (this.closed || track.kind !== TrackKind.KIND_AUDIO) return;
         console.log(`[Visualizer] Subscribed audio from ${participant.identity}`);
-        void this.pumpAudioTrack(track, participant.name || participant.identity);
+        void this.pumpAudioTrack(track, participant.name || participant.identity, participant.identity);
       },
     );
 
@@ -107,7 +107,7 @@ export class LiveKitVisualizerSession {
     }
   }
 
-  private async pumpAudioTrack(track: RemoteTrack, speaker: string): Promise<void> {
+  private async pumpAudioTrack(track: RemoteTrack, speaker: string, speakerKey: string): Promise<void> {
     const segmenter = new SpeechSegmenter({ sampleRate: INPUT_SAMPLE_RATE });
     this.segmenters.set(track, segmenter);
     const stream = new AudioStream(track, {
@@ -123,14 +123,14 @@ export class LiveKitVisualizerSession {
         if (done || this.closed) break;
         if (!frame || frame.data.length === 0) continue;
         for (const segment of segmenter.push(frame.data)) {
-          this.enqueueTranscription(segment, speaker);
+          this.enqueueTranscription(segment, speaker, speakerKey);
         }
       }
     } catch (err) {
       if (!this.closed) console.error('[Visualizer] AudioStream error:', err instanceof Error ? err.name : 'error');
     } finally {
       for (const segment of segmenter.flush()) {
-        if (!this.closed) this.enqueueTranscription(segment, speaker);
+        if (!this.closed) this.enqueueTranscription(segment, speaker, speakerKey);
       }
       this.segmenters.delete(track);
       this.audioReaders.delete(reader);
@@ -138,12 +138,12 @@ export class LiveKitVisualizerSession {
     }
   }
 
-  private enqueueTranscription(segment: SpeechSegment, speaker: string): void {
+  private enqueueTranscription(segment: SpeechSegment, speaker: string, speakerKey: string): void {
     this.transcriptionQueue = this.transcriptionQueue.then(async () => {
       if (this.closed) return;
       try {
         const text = await this.options.analyzer.transcribe(segment.pcm, this.lifecycleController.signal);
-        if (this.closed || !this.options.board.addTranscript(speaker, text)) return;
+        if (this.closed || !this.options.board.addTranscript(speaker, text, segment.startedAt, speakerKey)) return;
         this.scheduleUpdate();
       } catch (err) {
         console.error('[Visualizer] Transcription failed:', err instanceof Error ? err.name : 'error');

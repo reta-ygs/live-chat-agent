@@ -1,4 +1,5 @@
 import type { OpenAIInterruptPreset, OpenAISemanticEagerness, VoiceProvider } from '../config.js';
+import type { OffloadBridge, OffloadResult } from '../offload/types.js';
 
 export type AudioSampleRate = 16000 | 24000;
 
@@ -18,6 +19,7 @@ export interface RealtimeProviderOptions {
   onInterrupted: () => number | void;
   onClose?: (reason: string) => void;
   onError?: (error: unknown) => void;
+  offload?: OffloadBridge;
 }
 
 export interface RealtimeProvider {
@@ -28,6 +30,7 @@ export interface RealtimeProvider {
   sendAudioPcm(pcmMono: Buffer): void;
   sendVideoFrame?(jpegBuffer: Buffer): void;
   sendText(text: string): void;
+  deliverOffloadResult?(result: OffloadResult): void;
   close(): void;
   isOpen(): boolean;
 }

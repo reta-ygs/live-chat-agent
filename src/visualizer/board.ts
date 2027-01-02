@@ -7,6 +7,8 @@ export interface TranscriptEntry {
   at: string;
 }
 
+type StoredTranscriptEntry = TranscriptEntry & { speakerKey: string };
+
 export interface TopicItem {
   id: string;
   title: string;
@@ -155,7 +157,7 @@ export class ConversationBoard {
   private decisions: string[] = [];
   private questions: string[] = [];
   private unresolved: string[] = [];
-  private transcriptEntries: TranscriptEntry[] = [];
+  private transcriptEntries: StoredTranscriptEntry[] = [];
   private active = false;
   private pending = false;
   private closed = false;
@@ -173,7 +175,7 @@ export class ConversationBoard {
       decisions: [...this.decisions],
       questions: [...this.questions],
       unresolved: [...this.unresolved],
-      transcript: this.transcriptEntries.map(t => ({ ...t })),
+      transcript: this.transcriptEntries.map(({ speakerKey: _speakerKey, ...entry }) => entry),
       active: this.active,
       pending: this.pending,
       closed: this.closed,
@@ -228,7 +230,7 @@ export class ConversationBoard {
   setTopic(topic: string): void {
     if (this.closed) return;
     const next = cleanText(topic, 240);
-    if (!next || next === this.topic) return;
+    if (!next || (this.topicManuallyEdited && next === this.topic)) return;
     this.topic = next;
     this.topicManuallyEdited = true;
     this.changed();
@@ -237,20 +239,26 @@ export class ConversationBoard {
   setGoal(goal: string): void {
     if (this.closed) return;
     const next = cleanText(goal, 500);
-    if (!next || next === this.goal) return;
+    if (!next || (this.goalManuallyEdited && next === this.goal)) return;
     this.goal = next;
     this.goalManuallyEdited = true;
     this.changed();
   }
 
-  addTranscript(speaker: string, text: string, at = new Date().toISOString()): boolean {
+  addTranscript(
+    speaker: string,
+    text: string,
+    at = new Date().toISOString(),
+    speakerKey = cleanText(speaker, MAX_SPEAKER) || '参加者',
+  ): boolean {
     if (this.closed) return false;
     const cleanSpeaker = cleanText(speaker, MAX_SPEAKER) || '参加者';
+    const cleanSpeakerKey = cleanText(speakerKey, MAX_SPEAKER) || cleanSpeaker;
     const clean = cleanMultiline(text);
     if (!clean) return false;
     const last = this.transcriptEntries[this.transcriptEntries.length - 1];
-    if (last?.speaker === cleanSpeaker && last.text === clean) return false;
-    this.transcriptEntries.push({ speaker: cleanSpeaker, text: clean, at });
+    if (last?.speakerKey === cleanSpeakerKey && last.text === clean) return false;
+    this.transcriptEntries.push({ speaker: cleanSpeaker, text: clean, at, speakerKey: cleanSpeakerKey });
     if (this.transcriptEntries.length > MAX_TRANSCRIPT_ENTRIES) {
       this.transcriptEntries.splice(0, this.transcriptEntries.length - MAX_TRANSCRIPT_ENTRIES);
     }
@@ -287,6 +295,6 @@ export class ConversationBoard {
   }
 
   recentTranscript(limit = 40): TranscriptEntry[] {
-    return this.transcriptEntries.slice(-limit).map(t => ({ ...t }));
+    return this.transcriptEntries.slice(-limit).map(({ speakerKey: _speakerKey, ...entry }) => entry);
   }
 }

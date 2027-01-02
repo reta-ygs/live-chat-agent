@@ -19,6 +19,7 @@ describe('SpeechSegmenter', () => {
     expect(segments).toHaveLength(1);
     expect(segments[0].durationMs).toBeGreaterThan(1000);
     expect(segments[0].pcm.length % 2).toBe(0);
+    expect(Number.isNaN(Date.parse(segments[0].startedAt))).toBe(false);
   });
 
   it('drops short noise bursts below the minimum speech duration', () => {

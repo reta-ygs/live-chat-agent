@@ -76,6 +76,44 @@ function createTestConfig() {
   });
 }
 
+
+type InternalSlot = {
+  id: string;
+  mode: string;
+  agent: { stop(): Promise<void> } | null;
+  pendingAgent: unknown;
+  pendingJoin: Promise<void> | null;
+  pendingReplacement?: unknown;
+  joinCancelled: boolean;
+  muted: boolean;
+  offloadState: unknown;
+};
+
+function injectVoiceSlot(
+  manager: RoomManager,
+  roomId: string,
+  slotId: string,
+  agent: InternalSlot['agent'],
+): InternalSlot {
+  const rooms = (manager as unknown as {
+    rooms: Map<string, { defaults: Record<string, unknown>; agents: Map<string, InternalSlot> }>;
+  }).rooms;
+  const room = rooms.get(roomId);
+  if (!room) throw new Error('missing test room');
+  const slot = {
+    ...room.defaults,
+    id: slotId,
+    agent,
+    pendingAgent: null,
+    pendingJoin: null,
+    joinCancelled: false,
+    muted: false,
+    offloadState: { status: 'idle', generation: 0, updatedAt: new Date().toISOString() },
+  } as InternalSlot;
+  room.agents.set(slotId, slot);
+  return slot;
+}
+
 describe('visualizer mode LiveKit participation', () => {
   beforeEach(() => {
     mockState.rooms.length = 0;
@@ -152,6 +190,65 @@ describe('visualizer mode LiveKit participation', () => {
       'openai', 'test-openai-key', expect.anything(),
     );
 
+    await manager.stopAll();
+  });
+
+
+  it('reserves a visualizer switch while the previous voice session is stopping', async () => {
+    const manager = new RoomManager(createTestConfig());
+    const room = await manager.createRoom({ provider: 'gemini', autoJoinAgent: false });
+    let releaseStop!: () => void;
+    const stopPromise = new Promise<void>((resolve) => { releaseStop = resolve; });
+    const stop = vi.fn(() => stopPromise);
+    const slot = injectVoiceSlot(manager, room.id, 'voice-a', { stop });
+
+    const switching = manager.joinAgent(room.id, 'voice-a', {
+      provider: 'gemini',
+      mode: 'visualizer',
+    });
+    const switchingError = switching.then(() => null, (err: unknown) => err);
+    expect(stop).toHaveBeenCalledTimes(1);
+
+    await expect(manager.addAgent(room.id, { provider: 'gemini', mode: 'visualizer' }))
+      .rejects.toThrow('1人まで');
+    injectVoiceSlot(manager, room.id, 'voice-b', null);
+    await expect(manager.joinAgent(room.id, 'voice-b', { provider: 'gemini', mode: 'visualizer' }))
+      .rejects.toThrow('1人まで');
+
+    const leaving = manager.leaveAgent(room.id, 'voice-a');
+    releaseStop();
+    expect(await switchingError).toMatchObject({ message: expect.stringContaining('cancelled') });
+    await leaving;
+    expect(slot.pendingReplacement).toBeUndefined();
+    expect(slot.mode).toBe('casual');
+
+    const added = await manager.addAgent(room.id, { provider: 'gemini', mode: 'visualizer' });
+    expect(added.agents.some(agent => agent.mode === 'visualizer')).toBe(true);
+    await manager.stopAll();
+  });
+
+  it('releases the visualizer switch reservation after success or failure', async () => {
+    const manager = new RoomManager(createTestConfig());
+    const room = await manager.createRoom({ provider: 'gemini', autoJoinAgent: false });
+    const successfulSlot = injectVoiceSlot(manager, room.id, 'voice-success', {
+      stop: vi.fn(async () => {}),
+    });
+
+    await manager.joinAgent(room.id, 'voice-success', { provider: 'gemini', mode: 'visualizer' });
+    expect(successfulSlot.mode).toBe('visualizer');
+    expect(successfulSlot.pendingReplacement).toBeUndefined();
+
+    await manager.leaveAgent(room.id, 'voice-success', true);
+    const failingSlot = injectVoiceSlot(manager, room.id, 'voice-failure', {
+      stop: vi.fn(async () => { throw new Error('stop failed'); }),
+    });
+    await expect(manager.joinAgent(room.id, 'voice-failure', { provider: 'gemini', mode: 'visualizer' }))
+      .rejects.toThrow('stop failed');
+    expect(failingSlot.mode).toBe('casual');
+    expect(failingSlot.pendingReplacement).toBeUndefined();
+
+    const added = await manager.addAgent(room.id, { provider: 'gemini', mode: 'visualizer' });
+    expect(added.agents.some(agent => agent.mode === 'visualizer')).toBe(true);
     await manager.stopAll();
   });
 

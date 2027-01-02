@@ -2,6 +2,7 @@ export interface SpeechSegment {
   pcm: Buffer;
   durationMs: number;
   endedAt: number;
+  startedAt: string;
 }
 
 export interface SpeechSegmenterOptions {
@@ -30,6 +31,7 @@ export class SpeechSegmenter {
   private preRoll: Buffer[] = [];
   private capture: Buffer[] | null = null;
   private captureMs = 0;
+  private captureStartedAt = '';
   private voicedMs = 0;
   private silentMs = 0;
 
@@ -59,6 +61,7 @@ export class SpeechSegmenter {
       if (voiced) {
         this.capture = [...this.preRoll];
         this.captureMs = this.capture.reduce((sum, item) => sum + item.length / 2 * 1000 / this.sampleRate, 0);
+        this.captureStartedAt = new Date().toISOString();
         this.voicedMs = frameMs;
         this.silentMs = 0;
       }
@@ -91,12 +94,14 @@ export class SpeechSegmenter {
     const voicedEnough = this.voicedMs >= this.minSpeechMs;
     const pcm = Buffer.concat(this.capture);
     const durationMs = this.captureMs;
+    const startedAt = this.captureStartedAt;
     this.capture = null;
     this.captureMs = 0;
+    this.captureStartedAt = '';
     this.voicedMs = 0;
     this.silentMs = 0;
     this.preRoll = [];
     if (!voicedEnough || pcm.length < 2) return null;
-    return { pcm, durationMs, endedAt: now };
+    return { pcm, durationMs, endedAt: now, startedAt };
   }
 }

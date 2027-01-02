@@ -39,6 +39,25 @@ describe('ConversationBoard', () => {
     expect(board.snapshot().goal).toBe('参加者が決めたゴール');
   });
 
+
+
+  it('keeps manually confirmed values locked and distinguishes same-named speakers by key', () => {
+    const board = new ConversationBoard();
+    board.applyAnalysis({ topic: '推定された本題', goal: '推定されたゴール' });
+    board.setTopic('推定された本題');
+    board.setGoal('推定されたゴール');
+    board.applyAnalysis({ topic: '上書き後の本題', goal: '上書き後のゴール' });
+    expect(board.snapshot().topic).toBe('推定された本題');
+    expect(board.snapshot().goal).toBe('推定されたゴール');
+
+    expect(board.addTranscript('Guest', '同意です', undefined, 'guest-1')).toBe(true);
+    expect(board.addTranscript('Guest', '同意です', undefined, 'guest-1')).toBe(false);
+    expect(board.addTranscript('Guest', '同意です', undefined, 'guest-2')).toBe(true);
+    const snapshot = board.snapshot();
+    expect(snapshot.transcript).toHaveLength(2);
+    expect(snapshot.transcript[0]).not.toHaveProperty('speakerKey');
+  });
+
   it('applies validated analysis while preserving a manually edited topic', () => {
     const board = new ConversationBoard();
     board.setTopic('新機能の設計を決める');
