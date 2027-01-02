@@ -44,7 +44,7 @@ vi.mock('@google/genai', () => ({
   },
   Behavior: { NON_BLOCKING: 'NON_BLOCKING' },
   EndSensitivity: { END_SENSITIVITY_LOW: 'END_SENSITIVITY_LOW' },
-  FunctionResponseScheduling: { WHEN_IDLE: 'WHEN_IDLE' },
+  FunctionResponseScheduling: { WHEN_IDLE: 'WHEN_IDLE', SILENT: 'SILENT' },
   GoogleGenAI: class {
     live = {
       connect: vi.fn((params: {
@@ -128,16 +128,24 @@ describe('OpenAIRealtimeSession offload tools', () => {
     expect((disabledUpdate.session as { tools?: unknown }).tools).toBeUndefined();
   });
 
-  it('immediately acknowledges function completion and starts asynchronous backend work', async () => {
+  it('acknowledges completed function calls and starts asynchronous backend work', async () => {
     const offload = offloadBridge();
     const { socket } = await connectOpenAi({ offload });
     socket.send.mockClear();
 
     socket.emit('message', JSON.stringify({
       type: 'response.function_call_arguments.done',
+      response_id: 'resp-call-1',
       call_id: 'call-1',
       name: 'offload_deep_thinking',
       arguments: JSON.stringify({ request: '2 つの設計案を比較して' }),
+    }));
+    expect(offload.start).not.toHaveBeenCalled();
+    expect(sentEvents(socket)).toEqual([]);
+
+    socket.emit('message', JSON.stringify({
+      type: 'response.done',
+      response: { id: 'resp-call-1', status: 'completed' },
     }));
 
     expect(offload.start).toHaveBeenCalledWith('2 つの設計案を比較して', 'call-1');
@@ -151,6 +159,57 @@ describe('OpenAIRealtimeSession offload tools', () => {
       },
     });
     expect(events[1]).toEqual({ type: 'response.create' });
+  });
+
+  it('does not start or cancel backend work when the tool-calling response is cancelled', async () => {
+    const offload = offloadBridge();
+    const { socket } = await connectOpenAi({ offload });
+    socket.send.mockClear();
+
+    for (const name of ['offload_deep_thinking', 'cancel_deep_thinking']) {
+      socket.emit('message', JSON.stringify({
+        type: 'response.function_call_arguments.done',
+        response_id: 'resp-cancelled-' + name,
+        call_id: 'call-' + name,
+        name,
+        arguments: JSON.stringify({ request: '中断された依頼' }),
+      }));
+      socket.emit('message', JSON.stringify({
+        type: 'response.done',
+        response: { id: 'resp-cancelled-' + name, status: 'cancelled' },
+      }));
+    }
+
+    expect(offload.start).not.toHaveBeenCalled();
+    expect(offload.cancel).not.toHaveBeenCalled();
+    expect(sentEvents(socket)).toEqual([]);
+  });
+
+  it('acknowledges a completed call immediately but waits for speech to finish before speaking', async () => {
+    const offload = offloadBridge();
+    const { socket } = await connectOpenAi({ offload });
+    socket.send.mockClear();
+
+    socket.emit('message', JSON.stringify({ type: 'input_audio_buffer.speech_started' }));
+    socket.emit('message', JSON.stringify({
+      type: 'response.function_call_arguments.done',
+      response_id: 'resp-speaking-call',
+      call_id: 'call-speaking',
+      name: 'offload_deep_thinking',
+      arguments: JSON.stringify({ request: '発話中に確定する依頼' }),
+    }));
+    socket.emit('message', JSON.stringify({
+      type: 'response.done',
+      response: { id: 'resp-speaking-call', status: 'completed' },
+    }));
+
+    expect(offload.start).toHaveBeenCalledWith('発話中に確定する依頼', 'call-speaking');
+    expect(sentEvents(socket).map((event) => event.type)).toEqual(['conversation.item.create']);
+    socket.emit('message', JSON.stringify({ type: 'input_audio_buffer.speech_stopped' }));
+    expect(sentEvents(socket).map((event) => event.type)).toEqual([
+      'conversation.item.create',
+      'response.create',
+    ]);
   });
 
   it('injects a completed result at an idle boundary with conversation.item.create and response.create', async () => {
@@ -213,13 +272,18 @@ describe('OpenAIRealtimeSession offload tools', () => {
     session.deliverOffloadResult({ generation: 1, callId: 'call-1', text: '古い結果', outcome: 'completed' });
     socket.emit('message', JSON.stringify({
       type: 'response.function_call_arguments.done',
+      response_id: 'resp-cancel-call',
       call_id: 'cancel-call',
       name: 'cancel_deep_thinking',
       arguments: '{}',
     }));
-    expect(offload.cancel).toHaveBeenCalled();
+    expect(offload.cancel).not.toHaveBeenCalled();
 
-    socket.emit('message', JSON.stringify({ type: 'response.done' }));
+    socket.emit('message', JSON.stringify({
+      type: 'response.done',
+      response: { id: 'resp-cancel-call', status: 'completed' },
+    }));
+    expect(offload.cancel).toHaveBeenCalled();
     vi.advanceTimersByTime(1_000);
     expect(sentEvents(socket).some((event) => JSON.stringify(event).includes('古い結果'))).toBe(false);
   });
@@ -271,6 +335,8 @@ describe('GeminiLiveSession offload tools', () => {
     expect(geminiMocks.session.sendToolResponse).not.toHaveBeenCalled();
 
     session.deliverOffloadResult({ generation: 1, callId: 'call-1', text: '調査結果', outcome: 'completed' });
+    expect(geminiMocks.session.sendToolResponse).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(300);
     expect(geminiMocks.session.sendToolResponse).toHaveBeenCalledWith({
       functionResponses: expect.objectContaining({
         id: 'call-1',
@@ -300,6 +366,106 @@ describe('GeminiLiveSession offload tools', () => {
       functionResponses: expect.objectContaining({
         id: 'cancel-call',
         name: 'cancel_deep_thinking',
+      }),
+    });
+  });
+
+  it('keeps completed Gemini results locally queued and invalidates them on explicit cancellation', async () => {
+    const offload = offloadBridge();
+    const session = await connectGemini(offload);
+    const onmessage = toolParams()?.callbacks?.onmessage;
+
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'call-1', name: 'offload_deep_thinking', args: { request: '調べて' } }],
+      },
+    });
+    session.deliverOffloadResult({ generation: 1, callId: 'call-1', text: '取り消す結果', outcome: 'completed' });
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'cancel-call', name: 'cancel_deep_thinking', args: {} }],
+      },
+    });
+    vi.advanceTimersByTime(2_000);
+
+    const calls = geminiMocks.session.sendToolResponse.mock.calls.map(([payload]) => payload.functionResponses);
+    expect(calls[0]).toMatchObject({
+      id: 'call-1',
+      name: 'offload_deep_thinking',
+      scheduling: 'SILENT',
+    });
+    expect(calls[1]).toMatchObject({
+      id: 'cancel-call',
+      name: 'cancel_deep_thinking',
+    });
+    expect(JSON.stringify(calls)).not.toContain('取り消す結果');
+  });
+
+  it('closes a superseded Gemini call with a silent terminal response and ignores its stale result', async () => {
+    const start = vi.fn()
+      .mockReturnValueOnce({ accepted: true, generation: 1, message: 'accepted' })
+      .mockReturnValueOnce({ accepted: true, generation: 2, message: 'accepted' });
+    const offload = offloadBridge({ start });
+    const session = await connectGemini(offload);
+    const onmessage = toolParams()?.callbacks?.onmessage;
+
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'call-1', name: 'offload_deep_thinking', args: { request: '最初の依頼' } }],
+      },
+    });
+    session.deliverOffloadResult({ generation: 1, callId: 'call-1', text: '古い結果', outcome: 'completed' });
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'call-2', name: 'offload_deep_thinking', args: { request: '新しい依頼' } }],
+      },
+    });
+
+    expect(geminiMocks.session.sendToolResponse).toHaveBeenCalledWith({
+      functionResponses: expect.objectContaining({
+        id: 'call-1',
+        scheduling: 'SILENT',
+      }),
+    });
+
+    session.deliverOffloadResult({ generation: 1, callId: 'call-1', text: '古い結果', outcome: 'completed' });
+    session.deliverOffloadResult({ generation: 2, callId: 'call-2', text: '新しい結果', outcome: 'completed' });
+    vi.advanceTimersByTime(300);
+
+    const payloads = geminiMocks.session.sendToolResponse.mock.calls.map(([payload]) => payload.functionResponses);
+    expect(JSON.stringify(payloads)).not.toContain('古い結果');
+    expect(JSON.stringify(payloads)).toContain('新しい結果');
+  });
+
+  it('waits for a Gemini turn boundary before injecting a completed result', async () => {
+    const offload = offloadBridge();
+    const session = await connectGemini(offload);
+    const onmessage = toolParams()?.callbacks?.onmessage;
+
+    onmessage?.({
+      toolCall: {
+        functionCalls: [{ id: 'call-1', name: 'offload_deep_thinking', args: { request: '調べて' } }],
+      },
+    });
+    onmessage?.({
+      serverContent: {
+        modelTurn: { parts: [{ text: '少し調べますね' }] },
+      },
+    });
+    session.deliverOffloadResult({ generation: 1, callId: 'call-1', text: '境界待ちの結果', outcome: 'completed' });
+    vi.advanceTimersByTime(2_000);
+    expect(geminiMocks.session.sendToolResponse).not.toHaveBeenCalled();
+
+    onmessage?.({
+      serverContent: {
+        turnComplete: true,
+      },
+    });
+    vi.advanceTimersByTime(300);
+    expect(geminiMocks.session.sendToolResponse).toHaveBeenCalledWith({
+      functionResponses: expect.objectContaining({
+        id: 'call-1',
+        scheduling: 'WHEN_IDLE',
       }),
     });
   });

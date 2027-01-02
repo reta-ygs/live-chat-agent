@@ -549,6 +549,14 @@ export class RoomManager {
     if (slot.stopping) return slot.stopping;
     slot.joinCancelled = true;
     const session = slot.agent ?? slot.pendingAgent;
+    if (slot.offloadRuntime && slot.offloadState?.status === 'thinking') {
+      slot.offloadState = {
+        ...slot.offloadState,
+        status: 'cancelled',
+        detail: 'エージェント停止のため思考・調査を中断',
+        updatedAt: new Date().toISOString(),
+      };
+    }
     slot.agent = null;
     slot.pendingAgent = null;
     slot.offloadRuntime = undefined;

@@ -9,12 +9,23 @@ import type { RealtimeProvider, RealtimeProviderOptions } from './types.js';
 const OPENAI_REALTIME_URL = 'wss://api.openai.com/v1/realtime';
 const CONNECT_TIMEOUT_MS = 15_000;
 
+interface PendingOffloadFunctionCall {
+  callId: string;
+  request: string;
+  cancel: boolean;
+}
+
 interface OpenAIRealtimeServerEvent {
   type?: string;
   delta?: string;
   arguments?: string;
   call_id?: string;
   name?: string;
+  response_id?: string;
+  response?: {
+    id?: string;
+    status?: string;
+  };
   error?: {
     message?: string;
     type?: string;
@@ -34,6 +45,8 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
   private userSpeaking = false;
   private activeResponse = false;
   private responseCreatePending = false;
+  private responseCreateQueued = false;
+  private readonly pendingFunctionCalls = new Map<string, PendingOffloadFunctionCall[]>();
   private pendingOffload: OffloadResult | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -184,6 +197,8 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
         this.clearFlushTimer();
         this.pendingOffload = null;
         this.responseCreatePending = false;
+        this.responseCreateQueued = false;
+        this.pendingFunctionCalls.clear();
         this.activeResponse = false;
         this.userSpeaking = false;
         const reasonText = reasonBuf.toString() || 'none';
@@ -222,6 +237,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
       }
       case 'input_audio_buffer.speech_stopped': {
         this.userSpeaking = false;
+        this.flushQueuedResponseCreate();
         this.scheduleOffloadFlush();
         return;
       }
@@ -230,10 +246,18 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
         this.activeResponse = true;
         return;
       }
-      case 'response.done':
+      case 'response.done': {
+        this.activeResponse = false;
+        this.dispatchCompletedFunctionCalls(event);
+        this.flushQueuedResponseCreate();
+        this.scheduleOffloadFlush();
+        return;
+      }
       case 'response.cancelled':
       case 'response.failed': {
         this.activeResponse = false;
+        this.discardPendingFunctionCalls(event);
+        this.flushQueuedResponseCreate();
         this.scheduleOffloadFlush();
         return;
       }
@@ -245,36 +269,60 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
   }
 
   private handleFunctionCallDone(event: OpenAIRealtimeServerEvent): void {
-    if (!this.options.offload || !event.call_id) return;
+    if (!this.options.offload || !event.call_id || !event.response_id) return;
 
-    if (event.type !== 'response.function_call_arguments.done') return;
+    const cancel = this.isCancelToolCall(event);
+    if (!cancel && !this.isOffloadToolCall(event)) return;
+    let request = '';
+    if (!cancel) {
+      try {
+        const args = event.arguments ? JSON.parse(event.arguments) as { request?: unknown } : {};
+        request = typeof args.request === 'string' ? args.request : '';
+      } catch {
+        request = '';
+      }
+    }
+    const pending = this.pendingFunctionCalls.get(event.response_id) ?? [];
+    pending.push({ callId: event.call_id, request, cancel });
+    this.pendingFunctionCalls.set(event.response_id, pending);
+  }
 
-    if (this.isCancelToolCall(event)) {
+  private dispatchCompletedFunctionCalls(event: OpenAIRealtimeServerEvent): void {
+    const responseId = event.response?.id ?? event.response_id;
+    if (!responseId) return;
+    const pending = this.pendingFunctionCalls.get(responseId);
+    this.pendingFunctionCalls.delete(responseId);
+    if (!pending?.length || event.response?.status !== 'completed') return;
+
+    for (const call of pending) {
+      this.executeFunctionCall(call);
+    }
+    this.requestResponse();
+  }
+
+  private discardPendingFunctionCalls(event: OpenAIRealtimeServerEvent): void {
+    const responseId = event.response?.id ?? event.response_id;
+    if (responseId) this.pendingFunctionCalls.delete(responseId);
+  }
+
+  private executeFunctionCall(call: PendingOffloadFunctionCall): void {
+    if (!this.options.offload) return;
+    if (call.cancel) {
       this.pendingOffload = null;
       this.options.offload.cancel();
-      this.sendFunctionOutput(event.call_id, {
+      this.sendFunctionOutput(call.callId, {
         status: 'cancelled',
         message: '進行中の思考・調査はキャンセルしました。',
       });
-      this.requestResponse();
       return;
     }
 
-    if (!this.isOffloadToolCall(event)) return;
     this.pendingOffload = null;
-    let request = '';
-    try {
-      const args = event.arguments ? JSON.parse(event.arguments) as { request?: unknown } : {};
-      request = typeof args.request === 'string' ? args.request : '';
-    } catch {
-      request = '';
-    }
-    const started = this.options.offload.start(request, event.call_id);
-    this.sendFunctionOutput(event.call_id, {
+    const started = this.options.offload.start(call.request, call.callId);
+    this.sendFunctionOutput(call.callId, {
       status: started.accepted ? 'accepted' : 'error',
       message: started.message,
     });
-    this.requestResponse();
   }
 
   private isOffloadToolCall(event: OpenAIRealtimeServerEvent): boolean {
@@ -344,6 +392,21 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
 
   private requestResponse(): void {
     if (!this.isOpen()) return;
+    if (this.userSpeaking || this.activeResponse || this.responseCreatePending) {
+      this.responseCreateQueued = true;
+      return;
+    }
+    this.sendResponseCreateNow();
+  }
+
+  private flushQueuedResponseCreate(): void {
+    if (!this.responseCreateQueued || this.userSpeaking || this.activeResponse || this.responseCreatePending || !this.isOpen()) return;
+    this.responseCreateQueued = false;
+    this.sendResponseCreateNow();
+  }
+
+  private sendResponseCreateNow(): void {
+    if (!this.isOpen()) return;
     this.responseCreatePending = true;
     this.sendEvent({ type: 'response.create' });
   }
@@ -382,7 +445,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
         content: [{ type: 'input_text', text }],
       },
     });
-    this.requestResponse();
+    this.sendResponseCreateNow();
   }
 
   close(): void {
@@ -391,6 +454,8 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
     this.clearFlushTimer();
     this.pendingOffload = null;
     this.responseCreatePending = false;
+    this.responseCreateQueued = false;
+    this.pendingFunctionCalls.clear();
     this.activeResponse = false;
     this.userSpeaking = false;
     this.closed = true;
