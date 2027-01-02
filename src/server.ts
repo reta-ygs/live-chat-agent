@@ -1393,8 +1393,21 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     button.danger { background: var(--danger); }
     button.active { background: var(--ok); color: #0b110d; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
-    #stage { flex: 1; min-height: 0; overflow: auto; }
+    #stage { flex: 1; min-height: 0; overflow: auto; --screen-strip-size: clamp(88px, 18vw, 144px); }
+    #stage.screen-share-active { flex-direction: column; gap: 12px; overflow: hidden; }
+    #stage.screen-share-active.screen-share-landscape { --screen-strip-size: clamp(76px, 14vw, 112px); flex-direction: row; }
+    #stage.screen-share-active.screen-share-landscape.screen-share-compact { --screen-strip-size: clamp(56px, 10vw, 76px); }
+    #screenMain { display: none; }
+    #stage.screen-share-active #screenMain { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex: 1 1 auto; min-height: 0; width: 100%; }
+    #screenMain .tile { width: auto; height: auto; aspect-ratio: auto; min-width: 0; min-height: 0; }
+    #screenMain .tile video { object-fit: contain; transform: none; }
     #grid { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin: auto; flex: none; max-width: 100%; }
+    #stage.screen-share-active #grid { width: 100%; max-width: none; height: auto; margin: 0; flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; }
+    #stage.screen-share-active #grid .tile { width: var(--screen-strip-size); flex: 0 0 auto; }
+    #stage.screen-share-active #grid .tile.full-frame .media { bottom: 0; }
+    #stage.screen-share-active.screen-share-landscape #screenMain { width: auto; }
+    #stage.screen-share-active.screen-share-landscape #grid { width: var(--screen-strip-size); height: 100%; flex: 0 0 auto; flex-direction: column; overflow-x: hidden; overflow-y: auto; padding-right: 2px; padding-bottom: 0; }
+    #stage.screen-share-active.screen-share-landscape #grid .tile { width: 100%; }
     .tile { width: var(--side); aspect-ratio: 1; min-width: 0; background: var(--card); border: 2px solid var(--border); border-radius: 14px; display: grid; place-items: center; position: relative; overflow: hidden; }
     .tile.speaking { border-color: var(--ok); }
     .media { position: absolute; inset: 0; }
@@ -1432,7 +1445,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       <div id="error" class="error"></div>
     </div>
 
-    <div id="stage" style="display:none;"><div id="grid"></div></div>
+    <div id="stage" style="display:none;"><div id="screenMain"></div><div id="grid"></div></div>
     <div id="audioContainer" style="display:none;"></div>
   </main>
 
@@ -1669,10 +1682,15 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     }
 
     const stage = $('stage');
+    const screenMain = $('screenMain');
     const grid = $('grid');
     let width = 0;
     let height = 0;
     function layoutTiles() {
+      if (stage.classList.contains('screen-share-active')) {
+        grid.style.width = '';
+        return;
+      }
       const count = grid.childElementCount;
       if (!count || !width || !height) return;
 
@@ -1693,14 +1711,47 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       grid.style.width = (columns * side + (columns - 1) * gap) + 'px';
       grid.style.setProperty('--side', side + 'px');
     }
+    function useScreenShareLandscape(stageWidth, stageHeight) {
+      return stageWidth > stageHeight && stageHeight > 0 && stageHeight < 420;
+    }
+
+    function useCompactScreenShareStrip(stageHeight) {
+      return stageHeight > 0 && stageHeight < 200;
+    }
+
+    function updateScreenShareViewportMode() {
+      const landscape = useScreenShareLandscape(width, height);
+      stage.classList.toggle('screen-share-landscape', landscape);
+      stage.classList.toggle('screen-share-compact', landscape && useCompactScreenShareStrip(height));
+    }
+
     new ResizeObserver(([entry]) => {
       width = Math.floor(entry.contentRect.width);
       height = Math.floor(entry.contentRect.height);
+      updateScreenShareViewportMode();
       layoutTiles();
     }).observe(stage);
     new MutationObserver(layoutTiles).observe(grid, { childList: true });
 
-    function ensureTile(identity, label, fullFrame = false) {
+    let screenShareSequence = 0;
+
+    function updateScreenShareLayout() {
+      const screenTiles = Array.from(stage.querySelectorAll('.tile.screen-share'));
+      const featured = screenTiles.reduce((latest, tile) => {
+        if (!latest) return tile;
+        return Number(tile.dataset.screenOrder || 0) > Number(latest.dataset.screenOrder || 0) ? tile : latest;
+      }, null);
+      screenTiles.forEach((tile) => {
+        const isFeatured = tile === featured;
+        tile.classList.toggle('featured-screen', isFeatured);
+        const parent = isFeatured ? screenMain : grid;
+        if (tile.parentElement !== parent) parent.appendChild(tile);
+      });
+      stage.classList.toggle('screen-share-active', Boolean(featured));
+      layoutTiles();
+    }
+
+    function ensureTile(identity, label, fullFrame = false, isScreen = false) {
       let tile = document.getElementById('tile-' + identity);
       if (!tile) {
         tile = document.createElement('div');
@@ -1709,15 +1760,23 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         tile.innerHTML = '<div class="media"></div><div class="tile-name"></div>';
         grid.appendChild(tile);
       }
+      tile.classList.toggle('screen-share', isScreen);
+      if (isScreen) {
+        tile.dataset.screenOrder = String(++screenShareSequence);
+      }
       const name = tile.querySelector('.tile-name');
       name.textContent = label || identity;
       name.title = name.textContent;
+      if (isScreen) updateScreenShareLayout();
       return tile;
     }
 
     function removeTile(identity) {
       const tile = document.getElementById('tile-' + identity);
-      if (tile) tile.remove();
+      if (!tile) return;
+      const wasScreen = tile.classList.contains('screen-share');
+      tile.remove();
+      if (wasScreen) updateScreenShareLayout();
     }
 
     function cameraFacingMode(track) {
@@ -1777,6 +1836,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
               isScreen ? participant.identity + '-screen' : participant.identity,
               (participant.name || participant.identity) + (isScreen ? ' (画面共有)' : ''),
               isScreen,
+              isScreen,
             );
             const media = tile.querySelector('.media');
             media.innerHTML = '';
@@ -1796,6 +1856,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
               isScreen ? participant.identity + '-screen' : participant.identity,
               (participant.name || participant.identity) + (isScreen ? ' (画面共有・あなた)' : ' (あなた)'),
               true,
+              isScreen,
             );
             const media = tile.querySelector('.media');
             media.innerHTML = '';
@@ -1836,6 +1897,8 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
           $('controls').style.display = 'none';
           stage.style.display = 'none';
           grid.replaceChildren();
+          screenMain.replaceChildren();
+          updateScreenShareLayout();
           $('joinCard').style.display = 'block';
           $('joinBtn').disabled = false;
         });
