@@ -206,18 +206,19 @@ export class ConversationBoard {
   }
 
   setActive(active: boolean): void {
-    if (this.active === active) return;
+    if (this.closed || this.active === active) return;
     this.active = active;
     this.changed();
   }
 
   setPending(pending: boolean): void {
-    if (this.pending === pending) return;
+    if (this.closed || this.pending === pending) return;
     this.pending = pending;
     this.changed();
   }
 
   setError(message?: string): void {
+    if (this.closed) return;
     const next = message ? cleanText(message, 180) : undefined;
     if (this.error === next) return;
     this.error = next;
@@ -225,6 +226,7 @@ export class ConversationBoard {
   }
 
   setTopic(topic: string): void {
+    if (this.closed) return;
     const next = cleanText(topic, 240);
     if (!next || next === this.topic) return;
     this.topic = next;
@@ -233,6 +235,7 @@ export class ConversationBoard {
   }
 
   setGoal(goal: string): void {
+    if (this.closed) return;
     const next = cleanText(goal, 500);
     if (!next || next === this.goal) return;
     this.goal = next;
@@ -241,6 +244,7 @@ export class ConversationBoard {
   }
 
   addTranscript(speaker: string, text: string, at = new Date().toISOString()): boolean {
+    if (this.closed) return false;
     const cleanSpeaker = cleanText(speaker, MAX_SPEAKER) || '参加者';
     const clean = cleanMultiline(text);
     if (!clean) return false;
@@ -255,6 +259,7 @@ export class ConversationBoard {
   }
 
   applyAnalysis(raw: unknown): void {
+    if (this.closed) return;
     const analysis = validateBoardAnalysis(raw);
     if (!this.topicManuallyEdited && analysis.topic) this.topic = analysis.topic;
     if (!this.goalManuallyEdited && analysis.goal) this.goal = analysis.goal;

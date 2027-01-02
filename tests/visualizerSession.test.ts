@@ -1,7 +1,7 @@
-import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mockState = vi.hoisted(() => {
+const mockState = await vi.hoisted(async () => {
+  const { EventEmitter } = await import('node:events');
   const rooms: Array<EventEmitter & {
     name: string;
     connect: ReturnType<typeof vi.fn>;
