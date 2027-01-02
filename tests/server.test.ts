@@ -202,7 +202,7 @@ describe('Admin & Public Hono servers', () => {
     const room = await manager.createRoom({ title: 'Meeting', autoJoinAgent: false });
     const page = await (await createPublicApp(manager).request('/r/' + room.id)).text();
     const script = page.slice(page.indexOf("const stage = $('stage');"), page.indexOf('function ensureTile('));
-    const stage = { width: 1240, height: 560 };
+    const stage = { width: 1240, height: 560, classList: { contains: () => false } };
     const grid = { childElementCount: 4, style: { width: '', setProperty: vi.fn() } };
     const callbacks = new Map<object, () => void>();
     class Observer {
@@ -232,6 +232,141 @@ describe('Admin & Public Hono servers', () => {
     callbacks.get(grid)!();
     expect(grid.style.width).toBe('319px');
     expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '319px');
+  });
+
+  it('promotes the latest screen share to the main stage and restores the grid when it ends', async () => {
+    const manager = new RoomManager(config);
+    const room = await manager.createRoom({ title: 'Screen layout', autoJoinAgent: false });
+    const page = await (await createPublicApp(manager).request('/r/' + room.id)).text();
+    expect(page).toContain('#stage.screen-share-active #screenMain');
+    expect(page).toContain('#screenMain .tile video { object-fit: contain; transform: none; }');
+    expect(page).toContain('#stage.screen-share-active #grid .tile');
+
+    class FakeElement {
+      id = '';
+      dataset: Record<string, string> = {};
+      parentElement: FakeElement | null = null;
+      children: FakeElement[] = [];
+      textContent = '';
+      title = '';
+      classes = new Set<string>();
+      style = { width: '', setProperty: vi.fn() };
+      classList = {
+        add: (...names: string[]) => names.forEach((name) => this.classes.add(name)),
+        remove: (...names: string[]) => names.forEach((name) => this.classes.delete(name)),
+        toggle: (name: string, force?: boolean) => {
+          const enabled = force ?? !this.classes.has(name);
+          if (enabled) this.classes.add(name);
+          else this.classes.delete(name);
+          return enabled;
+        },
+        contains: (name: string) => this.classes.has(name),
+      };
+
+      set className(value: string) {
+        this.classes = new Set(value.split(/\s+/).filter(Boolean));
+      }
+
+      set innerHTML(value: string) {
+        this.children = [];
+        if (value.includes('media') && value.includes('tile-name')) {
+          const media = new FakeElement();
+          media.classList.add('media');
+          const name = new FakeElement();
+          name.classList.add('tile-name');
+          this.appendChild(media);
+          this.appendChild(name);
+        }
+      }
+
+      get childElementCount() {
+        return this.children.length;
+      }
+
+      appendChild(child: FakeElement) {
+        if (child.parentElement) {
+          child.parentElement.children = child.parentElement.children.filter((item) => item !== child);
+        }
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      }
+
+      remove() {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter((item) => item !== this);
+        this.parentElement = null;
+      }
+
+      querySelector(selector: string) {
+        return this.querySelectorAll(selector)[0] ?? null;
+      }
+
+      querySelectorAll(selector: string) {
+        const wanted = selector.split('.').filter(Boolean);
+        const matches: FakeElement[] = [];
+        const visit = (element: FakeElement) => {
+          for (const child of element.children) {
+            if (wanted.every((name) => child.classes.has(name))) matches.push(child);
+            visit(child);
+          }
+        };
+        visit(this);
+        return matches;
+      }
+    }
+
+    const stage = new FakeElement();
+    const screenMain = new FakeElement();
+    const grid = new FakeElement();
+    stage.appendChild(screenMain);
+    stage.appendChild(grid);
+    const created: FakeElement[] = [];
+    const document = {
+      createElement: () => {
+        const element = new FakeElement();
+        created.push(element);
+        return element;
+      },
+      getElementById: (id: string) => created.find((element) => element.id === id) ?? null,
+    };
+    const layoutTiles = vi.fn();
+    const start = page.indexOf('    let screenShareSequence = 0;');
+    const end = page.indexOf('    function cameraFacingMode', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const helpers = runInNewContext(
+      page.slice(start, end) + ';({ ensureTile, removeTile })',
+      { document, stage, screenMain, grid, layoutTiles },
+    ) as {
+      ensureTile: (identity: string, label: string, fullFrame?: boolean, isScreen?: boolean) => FakeElement;
+      removeTile: (identity: string) => void;
+    };
+
+    const firstShare = helpers.ensureTile('alice-screen', 'Alice (画面共有)', true, true);
+    expect(firstShare.classList.contains('screen-share')).toBe(true);
+    expect(firstShare.classList.contains('featured-screen')).toBe(true);
+    expect(firstShare.parentElement).toBe(screenMain);
+    expect(stage.classList.contains('screen-share-active')).toBe(true);
+
+    const cameraTile = helpers.ensureTile('alice', 'Alice');
+    expect(cameraTile.classList.contains('screen-share')).toBe(false);
+    expect(cameraTile.parentElement).toBe(grid);
+
+    const secondShare = helpers.ensureTile('bob-screen', 'Bob (画面共有)', true, true);
+    expect(secondShare.parentElement).toBe(screenMain);
+    expect(secondShare.classList.contains('featured-screen')).toBe(true);
+    expect(firstShare.parentElement).toBe(grid);
+    expect(firstShare.classList.contains('featured-screen')).toBe(false);
+
+    helpers.removeTile('bob-screen');
+    expect(firstShare.parentElement).toBe(screenMain);
+    expect(firstShare.classList.contains('featured-screen')).toBe(true);
+    expect(stage.classList.contains('screen-share-active')).toBe(true);
+
+    helpers.removeTile('alice-screen');
+    expect(stage.classList.contains('screen-share-active')).toBe(false);
+    expect(layoutTiles).toHaveBeenCalled();
   });
 
   it('mirrors the local self-view only for front or default cameras', async () => {
