@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { buildSystemInstruction, loadConfig, resolveVoiceForProvider } from '../src/config.js';
+import {
+  buildSystemInstruction,
+  loadConfig,
+  normalizeOffloadSettings,
+  resolveOffloadSettings,
+  resolveVoiceForProvider,
+} from '../src/config.js';
 
 describe('loadConfig', () => {
   it('requires at least one AI provider key', () => {
@@ -51,6 +57,31 @@ describe('loadConfig', () => {
       .toThrow('OPENAI_API_KEY');
   });
 
+  it('parses offload defaults and validates enum-like environment values', () => {
+    const cfg = loadConfig({
+      GEMINI_API_KEY: 'gemini-key',
+      OPENAI_API_KEY: 'openai-key',
+      OFFLOAD_ENABLED: 'true',
+      OFFLOAD_PROVIDER: 'openai',
+      OFFLOAD_GEMINI_MODEL: 'gemini-test',
+      OFFLOAD_OPENAI_MODEL: 'openai-test',
+      OFFLOAD_REASONING_EFFORT: 'high',
+      OFFLOAD_WEB_SEARCH: 'false',
+      OFFLOAD_TIMEOUT_MS: '12000',
+    });
+    expect(cfg.offload).toEqual({
+      enabled: true,
+      provider: 'openai',
+      geminiModel: 'gemini-test',
+      openaiModel: 'openai-test',
+      reasoningEffort: 'high',
+      webSearch: false,
+      timeoutMs: 12_000,
+    });
+    expect(() => loadConfig({ GEMINI_API_KEY: 'key', OFFLOAD_PROVIDER: 'anthropic' })).toThrow('OFFLOAD_PROVIDER');
+    expect(() => loadConfig({ GEMINI_API_KEY: 'key', OFFLOAD_REASONING_EFFORT: 'maximum' })).toThrow('OFFLOAD_REASONING_EFFORT');
+  });
+
   it('parses OpenAI Realtime interruption preset and threshold defaults', () => {
     const defaults = loadConfig({ OPENAI_API_KEY: 'key' });
     expect(defaults.openaiInterruptPreset).toBe('backchannel');
@@ -82,5 +113,84 @@ describe('loadConfig', () => {
     const prompt = buildSystemInstruction('facilitator', '設計レビュー');
     expect(prompt).toContain('ファシリテーター');
     expect(prompt).toContain('設計レビュー');
+  });
+});
+
+describe('offload settings', () => {
+  it('uses environment defaults when a request omits offload and accepts per-agent overrides', () => {
+    const cfg = loadConfig({ GEMINI_API_KEY: 'gemini-key', OPENAI_API_KEY: 'openai-key' });
+    const defaultsOnly = normalizeOffloadSettings(undefined, cfg.offload);
+    expect(defaultsOnly).toMatchObject({
+      enabled: false,
+      provider: 'auto',
+      reasoningEffort: 'medium',
+      webSearch: true,
+    });
+
+    const overridden = normalizeOffloadSettings({
+      enabled: true,
+      provider: 'gemini',
+      model: '  custom-model  ',
+      reasoningEffort: 'low',
+      webSearch: false,
+    }, cfg.offload);
+    expect(overridden).toEqual({
+      enabled: true,
+      provider: 'gemini',
+      model: 'custom-model',
+      reasoningEffort: 'low',
+      webSearch: false,
+    });
+  });
+
+  it('rejects malformed offload settings without weakening unknown future fields', () => {
+    const cfg = loadConfig({ GEMINI_API_KEY: 'gemini-key' });
+    expect(() => normalizeOffloadSettings([], cfg.offload)).toThrow('Invalid offload settings');
+    expect(() => normalizeOffloadSettings({ enabled: 'yes' }, cfg.offload)).toThrow('Invalid offload settings');
+    expect(() => normalizeOffloadSettings({ provider: 'anthropic' }, cfg.offload)).toThrow('Invalid offload provider');
+    expect(() => normalizeOffloadSettings({ reasoningEffort: 'max' }, cfg.offload)).toThrow('Invalid offload reasoning');
+    expect(() => normalizeOffloadSettings({ model: 'x'.repeat(201) }, cfg.offload)).toThrow('too long');
+  });
+
+  it('matches backend provider to front provider in auto mode and resolves credentials', () => {
+    const cfg = loadConfig({ GEMINI_API_KEY: 'gemini-key', OPENAI_API_KEY: 'openai-key' });
+    const settings = normalizeOffloadSettings({ enabled: true }, cfg.offload);
+
+    expect(resolveOffloadSettings(settings, 'gemini', cfg)).toMatchObject({
+      enabled: true,
+      backendProvider: 'gemini',
+      backendModel: 'gemini-3.8-flash',
+      credential: 'gemini-key',
+    });
+    expect(resolveOffloadSettings(settings, 'openai', cfg)).toMatchObject({
+      enabled: true,
+      backendProvider: 'openai',
+      backendModel: 'gpt-6.3-astra',
+      credential: 'openai-key',
+    });
+  });
+
+  it('keeps offload disabled for unsupported providers and when switched off', () => {
+    const cfg = loadConfig({ GEMINI_API_KEY: 'gemini-key', OPENAI_API_KEY: 'openai-key' });
+    const enabled = normalizeOffloadSettings({ enabled: true }, cfg.offload);
+    const disabled = normalizeOffloadSettings({ enabled: false }, cfg.offload);
+
+    expect(resolveOffloadSettings(enabled, 'openai-live', cfg).enabled).toBe(false);
+    expect(resolveOffloadSettings(enabled, 'gemini-duplex', cfg).enabled).toBe(false);
+    expect(resolveOffloadSettings(disabled, 'gemini', cfg).enabled).toBe(false);
+  });
+
+  it('supports cross-provider overrides and fails closed when that credential is missing', () => {
+    const cfg = loadConfig({ GEMINI_API_KEY: 'gemini-key', OPENAI_API_KEY: 'openai-key' });
+    const cross = normalizeOffloadSettings({ enabled: true, provider: 'openai', model: 'backend-custom' }, cfg.offload);
+    expect(resolveOffloadSettings(cross, 'gemini', cfg)).toMatchObject({
+      enabled: true,
+      backendProvider: 'openai',
+      backendModel: 'backend-custom',
+      credential: 'openai-key',
+    });
+
+    const geminiOnly = loadConfig({ GEMINI_API_KEY: 'gemini-key' });
+    expect(() => resolveOffloadSettings(cross, 'gemini', geminiOnly)).toThrow('offload backend "openai"');
   });
 });

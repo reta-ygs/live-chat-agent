@@ -14,6 +14,7 @@ interface MockGeminiSession {
   close: ReturnType<typeof vi.fn>;
   sendRealtimeInput: ReturnType<typeof vi.fn>;
   sendClientContent: ReturnType<typeof vi.fn>;
+  sendToolResponse: ReturnType<typeof vi.fn>;
 }
 
 const mockState = await vi.hoisted(async () => {
@@ -57,8 +58,10 @@ const mockState = await vi.hoisted(async () => {
   }
 
   const liveConnect = vi.fn<(params: MockGeminiLiveConnectParams) => Promise<MockGeminiSession>>();
+  const generateContent = vi.fn();
 
   return {
+    generateContent,
     createdRooms,
     createdAudioSources,
     createdLocalTracks,
@@ -74,6 +77,22 @@ vi.mock('@google/genai', () => ({
     START_OF_ACTIVITY_INTERRUPTS: 'START_OF_ACTIVITY_INTERRUPTS',
     NO_INTERRUPTION: 'NO_INTERRUPTION',
   },
+  Behavior: {
+    NON_BLOCKING: 'NON_BLOCKING',
+  },
+  FunctionResponseScheduling: {
+    WHEN_IDLE: 'WHEN_IDLE',
+    SILENT: 'SILENT',
+  },
+  ThinkingLevel: {
+    LOW: 'LOW',
+    MEDIUM: 'MEDIUM',
+    HIGH: 'HIGH',
+  },
+  Type: {
+    OBJECT: 'OBJECT',
+    STRING: 'STRING',
+  },
   EndSensitivity: {
     END_SENSITIVITY_LOW: 'END_SENSITIVITY_LOW',
   },
@@ -86,6 +105,9 @@ vi.mock('@google/genai', () => ({
   GoogleGenAI: class {
     live = {
       connect: mockState.liveConnect,
+    };
+    models = {
+      generateContent: mockState.generateContent,
     };
   },
 }));
@@ -135,6 +157,7 @@ function createMockGeminiSession(): MockGeminiSession {
     close: vi.fn(),
     sendRealtimeInput: vi.fn(),
     sendClientContent: vi.fn(),
+    sendToolResponse: vi.fn(),
   };
 }
 
@@ -144,6 +167,7 @@ describe('RoomManager.createRoom atomic rollback', () => {
     mockState.createdAudioSources.length = 0;
     mockState.createdLocalTracks.length = 0;
     mockState.liveConnect.mockReset();
+    mockState.generateContent.mockReset();
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
@@ -500,4 +524,116 @@ describe('RoomManager.createRoom atomic rollback', () => {
     await deletePromise;
     expect(rooms.listRooms()).toEqual([]);
   });
+
+  it('wires enabled offload settings into the Gemini session and exposes state in summaries', async () => {
+    const config = loadConfig({
+      GEMINI_API_KEY: 'test-gemini-key',
+      LIVEKIT_URL: 'wss://example.livekit.cloud',
+      LIVEKIT_API_KEY: 'devkey',
+      LIVEKIT_API_SECRET: 'devsecret123456789012345678901234567890',
+      OFFLOAD_ENABLED: 'true',
+      OFFLOAD_REASONING_EFFORT: 'high',
+      OFFLOAD_WEB_SEARCH: 'false',
+    });
+    const rooms = new RoomManager(config);
+    mockState.liveConnect.mockResolvedValueOnce(createMockGeminiSession());
+
+    const created = await rooms.createRoom({ title: 'Offload Room', autoJoinAgent: true });
+    const params = mockState.liveConnect.mock.calls[0][0] as MockGeminiLiveConnectParams & {
+      config?: {
+        systemInstruction?: { parts?: Array<{ text?: string }> };
+        tools?: Array<{ functionDeclarations?: Array<{ name?: string; behavior?: string }> }>;
+      };
+    };
+    expect(params.config?.tools?.[0].functionDeclarations?.map((tool) => tool.name)).toEqual([
+      'offload_deep_thinking',
+      'cancel_deep_thinking',
+    ]);
+    expect(params.config?.tools?.[0].functionDeclarations?.[0].behavior).toBe('NON_BLOCKING');
+    const instructions = params.config?.systemInstruction?.parts?.[0]?.text ?? '';
+    expect(instructions).toContain('offload_deep_thinking');
+    expect(instructions).toContain('cancel_deep_thinking');
+
+    expect(created.agents[0].offload).toMatchObject({
+      enabled: true,
+      provider: 'auto',
+      reasoningEffort: 'high',
+      webSearch: false,
+    });
+    expect(created.agents[0].offloadState).toMatchObject({
+      status: 'idle',
+      generation: 0,
+      provider: 'gemini',
+      model: 'gemini-3.8-flash',
+    });
+
+    await rooms.stopAll();
+  });
+
+  it('marks an active offload as cancelled when the agent stops', async () => {
+    const config = loadConfig({
+      GEMINI_API_KEY: 'test-gemini-key',
+      LIVEKIT_URL: 'wss://example.livekit.cloud',
+      LIVEKIT_API_KEY: 'devkey',
+      LIVEKIT_API_SECRET: 'devsecret123456789012345678901234567890',
+      OFFLOAD_ENABLED: 'true',
+    });
+    const rooms = new RoomManager(config);
+    mockState.generateContent.mockImplementationOnce((request: {
+      config?: { abortSignal?: AbortSignal };
+    }) => new Promise((_resolve, reject) => {
+      request.config?.abortSignal?.addEventListener('abort', () => {
+        const error = new Error('aborted');
+        error.name = 'AbortError';
+        reject(error);
+      });
+    }));
+    mockState.liveConnect.mockResolvedValueOnce(createMockGeminiSession());
+
+    const created = await rooms.createRoom({ title: 'Stop Offload', autoJoinAgent: true });
+    const params = mockState.liveConnect.mock.calls[0][0] as MockGeminiLiveConnectParams;
+    params.callbacks?.onmessage?.({
+      toolCall: {
+        functionCalls: [{
+          id: 'call-1',
+          name: 'offload_deep_thinking',
+          args: { request: '調べて' },
+        }],
+      },
+    });
+    expect(rooms.getRoom(created.id)?.agents[0].offloadState?.status).toBe('thinking');
+
+    const stopped = await rooms.leaveAgent(created.id);
+    expect(stopped.agents[0].offloadState?.status).toBe('cancelled');
+
+    await rooms.stopAll();
+  });
+
+  it('rejects malformed offload settings before creating a room', async () => {
+    const config = createTestConfig();
+    const rooms = new RoomManager(config);
+
+    await expect(rooms.createRoom({
+      title: 'Invalid Offload',
+      autoJoinAgent: false,
+      offload: { enabled: 'yes' },
+    })).rejects.toThrow('Invalid offload settings');
+    expect(rooms.listRooms()).toEqual([]);
+  });
+
+  it('fails closed when a cross-provider offload backend credential is unavailable', async () => {
+    const config = createTestConfig();
+    const rooms = new RoomManager(config);
+    const created = await rooms.createRoom({
+      title: 'Cross Backend',
+      autoJoinAgent: false,
+      offload: { enabled: true, provider: 'openai' },
+    });
+
+    await expect(rooms.joinAgent(created.id)).rejects.toThrow('offload backend "openai"');
+    expect(rooms.getRoom(created.id)?.agentConnected).toBe(false);
+    expect(mockState.liveConnect).not.toHaveBeenCalled();
+    await rooms.stopAll();
+  });
+
 });
