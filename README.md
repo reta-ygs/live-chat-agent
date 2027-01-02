@@ -86,6 +86,22 @@ Kubernetes では Workload Identity Federation の外部アカウント設定を
 キーの更新後はプロセスを再起動してください。
 ローカルでは `GEMINI_SECRET_RESOURCE` を省略して `GEMINI_API_KEY` を利用できます。
 
+### OpenAI Realtime の相槌・割り込み制御
+
+OpenAI Realtime（`openai`）では、既定の「相槌で止めない」プリセットが `semantic_vad`・`eagerness: low`・`interrupt_response: false` で接続します。
+短い「うん」「なるほど」ではモデルの発話を止めず、入力 PCM の有声区間が一定時間（既定 800ms）続いたときだけ、アプリ側が `response.cancel` を送って再生待ちの音声も破棄します。発話終了イベントが遅れても、後続の無音や入力途絶は割り込み時間にカウントしません。
+管理画面の AI 設定では OpenAI Realtime 選択時に「相槌で止めない」と「標準（即時割り込み）」を AI ごとに切り替えられます（現在の既定プリセットには「（既定）」と表示されます）。
+「標準」は従来どおり `server_vad` の発話開始で即時に割り込みます。
+
+既定プリセットと閾値は環境変数でも調整できます。
+
+- `OPENAI_REALTIME_INTERRUPT_PRESET`: `backchannel`（既定）または `immediate`
+- `OPENAI_REALTIME_INTERRUPT_MS`: 相槌で止めないプリセットで割り込むまでの持続発話時間（既定 `800`、200〜5000ms）
+- `OPENAI_REALTIME_EAGERNESS`: semantic VAD の応答性（`low` 既定、`medium` / `high` / `auto`）
+
+`ALLOW_INTERRUPTION=false` は引き続き自動割り込み全体を無効にします。
+手動のテキスト指示を送った場合は、進行中の応答をキャンセルして新しい指示を優先します。
+
 ### GPT-Live-1.2 で日本語の会議に参加する
 
 OpenAI の認証を設定すると、管理画面で AI 参加者ごとに「GPT-Live-1.2」を選べます。

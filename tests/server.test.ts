@@ -50,7 +50,14 @@ describe('Admin & Public Hono servers', () => {
       voices: { 'openai-live': ['harema', 'shida'] },
       defaultVoices: { 'openai-live': 'harema', openai: 'marin' },
       screenVisionProviders: ['gemini', 'gemini-duplex'],
+      defaultOpenaiInterruptPreset: 'backchannel',
+      openaiInterruptMs: 800,
+      openaiSemanticEagerness: 'low',
     });
+    expect(options.openaiInterruptPresets).toEqual([
+      expect.objectContaining({ id: 'backchannel' }),
+      expect.objectContaining({ id: 'immediate' }),
+    ]);
     const response = await app.request('/api/rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -67,6 +74,21 @@ describe('Admin & Public Hono servers', () => {
     expect(() => manager.setScreenVision(room.id, true)).toThrow('video');
     expect(manager.listRooms()[0].screenVisionEnabled).toBe(false);
     await expect(rooms.createRoom({ provider: 'openai-live', autoJoinAgent: false })).rejects.toThrow('API key');
+  });
+
+  it('stores and validates the OpenAI Realtime interruption preset per agent', async () => {
+    const both = { ...config, openaiCredential: 'test-openai-key' };
+    const manager = new RoomManager(both);
+    const room = await manager.createRoom({
+      provider: 'openai', autoJoinAgent: false, openaiInterruptPreset: 'immediate',
+    });
+    expect(room).toMatchObject({ provider: 'openai', openaiInterruptPreset: 'immediate' });
+
+    const defaultRoom = await manager.createRoom({ provider: 'openai', autoJoinAgent: false });
+    expect(defaultRoom.openaiInterruptPreset).toBe('backchannel');
+    await expect(manager.createRoom({
+      provider: 'openai', autoJoinAgent: false, openaiInterruptPreset: 'unexpected' as never,
+    })).rejects.toThrow('Invalid OpenAI interruption preset');
   });
 
   it('switches Japanese voices and restores screen controls when returning to Gemini', async () => {
@@ -109,6 +131,7 @@ describe('Admin & Public Hono servers', () => {
     change();
     expect(screenVisionLabel.hidden).toBe(true);
     expect(liveNotice.hidden).toBe(false);
+    expect(elements.openaiInterruptWrap.hidden).toBe(true);
     expect(voice.value).toBe('harema');
     expect(voice.innerHTML).toContain('shida');
     voice.value = 'shida';
@@ -123,6 +146,12 @@ describe('Admin & Public Hono servers', () => {
     }]);
     await window.invitePreset('another-room', 0, 1);
     expect(payloads[2]).toMatchObject(['/api/rooms/another-room/agents', { provider: 'openai-live', voice: 'shida' }]);
+    provider.value = 'openai';
+    change();
+    expect(elements.openaiInterruptWrap.hidden).toBe(false);
+    expect(elements.openaiInterruptPreset.innerHTML).toContain('相槌で止めない');
+    expect(elements.openaiInterruptPreset.value).toBe('backchannel');
+    elements.openaiInterruptPreset.value = 'immediate';
     provider.value = 'gemini';
     change();
     expect(screenVisionLabel.hidden).toBe(false);

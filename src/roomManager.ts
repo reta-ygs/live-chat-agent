@@ -6,6 +6,7 @@ import {
   getProviderCredential,
   getModelForProvider,
   isBotMode,
+  isOpenAIInterruptPreset,
   isRecordingFormat,
   isVoiceProvider,
   resolveVoiceForProvider,
@@ -13,6 +14,7 @@ import {
   supportsTextInput,
   type AppConfig,
   type BotMode,
+  type OpenAIInterruptPreset,
   type RecordingFormat,
   type VoiceName,
   type VoiceProvider,
@@ -36,6 +38,7 @@ const FINISH_TIMEOUT_MS = 90_000;
 export interface AgentRequest {
   listenToAgents?: boolean;
   provider?: VoiceProvider;
+  openaiInterruptPreset?: OpenAIInterruptPreset;
   voice?: string;
   mode?: BotMode;
   botName?: string;
@@ -77,6 +80,7 @@ export interface RoomSummary {
   joinUrl: string;
   createdAt: string;
   provider: VoiceProvider;
+  openaiInterruptPreset: OpenAIInterruptPreset;
   model: string;
   voice: VoiceName;
   mode: BotMode;
@@ -94,6 +98,7 @@ export interface RoomSummary {
 
 interface AgentSettings {
   provider: VoiceProvider;
+  openaiInterruptPreset: OpenAIInterruptPreset;
   model: string;
   voice: VoiceName;
   mode: BotMode;
@@ -320,6 +325,9 @@ export class RoomManager {
       throw new Error('Invalid agent settings.');
     }
     if (req.mode !== undefined && !isBotMode(req.mode)) throw new Error('Invalid mode.');
+    if (req.openaiInterruptPreset !== undefined && !isOpenAIInterruptPreset(req.openaiInterruptPreset)) {
+      throw new Error('Invalid OpenAI interruption preset.');
+    }
     const mode = req.mode ?? 'casual';
     let provider = req.provider ?? this.config.defaultProvider;
     if (mode === 'visualizer') {
@@ -342,7 +350,8 @@ export class RoomManager {
         : `${this.config.visualizerGeminiTranscriptionModel} + ${this.config.visualizerGeminiAnalysisModel}`
       : getModelForProvider(provider, this.config);
     return {
-      provider, model, voice,
+      provider, openaiInterruptPreset: req.openaiInterruptPreset ?? this.config.openaiInterruptPreset,
+      model, voice,
       mode, botName, customPrompt,
       enableScreenVision: mode !== 'visualizer' && supportsScreenVision(provider) && req.enableScreenVision === true,
       listenToAgents: mode !== 'visualizer' && req.listenToAgents === true,
@@ -498,6 +507,9 @@ export class RoomManager {
           allowInterruption: this.config.allowInterruption,
           silenceDurationMs: this.config.silenceDurationMs,
           prefixPaddingMs: this.config.prefixPaddingMs,
+          openaiInterruptPreset: slot.openaiInterruptPreset,
+          openaiInterruptMs: this.config.openaiInterruptMs,
+          openaiSemanticEagerness: this.config.openaiSemanticEagerness,
           onAudio: (pcm24k) => {
             voiceSession?.enqueuePcm24k(pcm24k);
           },
@@ -1000,7 +1012,8 @@ export class RoomManager {
 
   private toSummary(room: ManagedRoom): RoomSummary {
     const agents: AgentSummary[] = Array.from(room.agents.values(), slot => ({
-      id: slot.id, provider: slot.provider, model: slot.model, voice: slot.voice, mode: slot.mode,
+      id: slot.id, provider: slot.provider, openaiInterruptPreset: slot.openaiInterruptPreset,
+      model: slot.model, voice: slot.voice, mode: slot.mode,
       botName: slot.botName, customPrompt: slot.customPrompt, listenToAgents: slot.listenToAgents,
       connected: !!slot.agent, joining: !!slot.pendingJoin, leaving: !!slot.stopping,
       muted: slot.mode === 'visualizer' ? true : slot.muted, enableScreenVision: slot.enableScreenVision, lastError: slot.lastError,
@@ -1016,6 +1029,7 @@ export class RoomManager {
       joinUrl: `${this.config.publicBaseUrl}/r/${room.id}`,
       createdAt: room.createdAt,
       provider: first.provider,
+      openaiInterruptPreset: first.openaiInterruptPreset,
       model: first.model,
       voice: first.voice,
       mode: first.mode,

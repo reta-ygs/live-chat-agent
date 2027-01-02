@@ -71,6 +71,33 @@ describe('loadConfig', () => {
       .toThrow('OPENAI_API_KEY');
   });
 
+  it('parses OpenAI Realtime interruption preset and threshold defaults', () => {
+    const defaults = loadConfig({ OPENAI_API_KEY: 'key' });
+    expect(defaults.openaiInterruptPreset).toBe('backchannel');
+    expect(defaults.openaiInterruptMs).toBe(800);
+    expect(defaults.openaiSemanticEagerness).toBe('low');
+
+    const custom = loadConfig({
+      OPENAI_API_KEY: 'key',
+      OPENAI_REALTIME_INTERRUPT_PRESET: 'immediate',
+      OPENAI_REALTIME_INTERRUPT_MS: '950',
+      OPENAI_REALTIME_EAGERNESS: 'medium',
+    });
+    expect(custom.openaiInterruptPreset).toBe('immediate');
+    expect(custom.openaiInterruptMs).toBe(950);
+    expect(custom.openaiSemanticEagerness).toBe('medium');
+
+    const invalid = loadConfig({
+      OPENAI_API_KEY: 'key',
+      OPENAI_REALTIME_INTERRUPT_PRESET: 'unexpected',
+      OPENAI_REALTIME_INTERRUPT_MS: '50',
+      OPENAI_REALTIME_EAGERNESS: 'unexpected',
+    });
+    expect(invalid.openaiInterruptPreset).toBe('backchannel');
+    expect(invalid.openaiInterruptMs).toBe(800);
+    expect(invalid.openaiSemanticEagerness).toBe('low');
+  });
+
   it('appends custom prompt to mode preset', () => {
     const prompt = buildSystemInstruction('facilitator', '設計レビュー');
     expect(prompt).toContain('ファシリテーター');
