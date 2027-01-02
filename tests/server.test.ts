@@ -234,6 +234,65 @@ describe('Admin & Public Hono servers', () => {
     expect(grid.style.setProperty).toHaveBeenLastCalledWith('--side', '319px');
   });
 
+  it('mirrors the local self-view only for front or default cameras', async () => {
+    const manager = new RoomManager(config);
+    const room = await manager.createRoom({ title: 'Mirror', autoJoinAgent: false });
+    const page = await (await createPublicApp(manager).request('/r/' + room.id)).text();
+    expect(page).toContain('.tile video.mirror-self-view { transform: scaleX(-1); }');
+
+    const start = page.indexOf('function cameraFacingMode');
+    const end = page.indexOf("    $('joinBtn').addEventListener", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const helpers = runInNewContext(
+      page.slice(start, end) + ';({ shouldMirrorSelfView, attachLocalVideoElement })',
+      {},
+    ) as {
+      shouldMirrorSelfView: (track: object, isScreen: boolean) => boolean;
+      attachLocalVideoElement: (track: { attach: () => object }, isScreen: boolean) => object;
+    };
+
+    const mediaTrack = (facingMode?: string) => ({ getSettings: () => ({ facingMode }) });
+    const makeVideoElement = () => {
+      const classes = new Set<string>();
+      return {
+        muted: false,
+        classes,
+        classList: {
+          toggle: (name: string, enabled: boolean) => {
+            if (enabled) classes.add(name);
+            else classes.delete(name);
+          },
+        },
+      };
+    };
+    const attachFor = (trackMedia: object, isScreen: boolean) => {
+      const el = makeVideoElement();
+      const track = { mediaStreamTrack: trackMedia, attach: () => el };
+      expect(helpers.attachLocalVideoElement(track, isScreen)).toBe(el);
+      return el;
+    };
+
+    for (const [facingMode, isScreen, expected] of [
+      ['user', false, true],
+      [undefined, false, true],
+      ['environment', false, false],
+      ['left', false, false],
+      ['right', false, false],
+      ['user', true, false],
+    ] as const) {
+      const el = attachFor(mediaTrack(facingMode), isScreen);
+      expect(el.muted).toBe(true);
+      expect(el.classes.has('mirror-self-view')).toBe(expected);
+    }
+
+    const processedRearCamera = {
+      getSourceTrackSettings: () => ({ facingMode: 'environment' }),
+      mediaStreamTrack: mediaTrack(undefined),
+    };
+    expect(helpers.shouldMirrorSelfView(processedRearCamera, false)).toBe(false);
+  });
+
   it('returns 404 for unknown room on public app', async () => {
     const res = await publicApp.request('/r/nonexistent');
     expect(res.status).toBe(404);
