@@ -552,6 +552,84 @@ describe('Admin & Public Hono servers', () => {
     expect(helpers.shouldMirrorSelfView(processedRearCamera, false)).toBe(false);
   });
 
+
+  it('serves a live board snapshot, topic editing, SSE and safe board HTML', async () => {
+    const manager = new RoomManager(config);
+    const room = await manager.createRoom({
+      title: 'ボード <img src=x onerror=alert(1)>',
+      autoJoinAgent: false,
+    });
+    const app = createPublicApp(manager);
+
+    const initial = await app.request('/api/public/rooms/' + room.id + '/board');
+    expect(initial.status).toBe(200);
+    const initialBoard = await initial.json() as { active: boolean; topic: string; version: number };
+    expect(initialBoard).toMatchObject({ active: false, topic: '' });
+
+    const crossSite = await app.request('/api/public/rooms/' + room.id + '/board/topic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ topic: 'bad' }),
+    });
+    expect(crossSite.status).toBe(403);
+
+    const topic = await app.request('/api/public/rooms/' + room.id + '/board/topic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: '  設計方針を決める  ' }),
+    });
+    expect(topic.status).toBe(200);
+    expect(await topic.json()).toMatchObject({ topic: '設計方針を決める', active: false });
+
+    const goal = await app.request('/api/public/rooms/' + room.id + '/board/goal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ goal: '  実装方針を合意する  ' }),
+    });
+    expect(goal.status).toBe(200);
+    expect(await goal.json()).toMatchObject({ goal: '実装方針を合意する' });
+
+    const manualWithoutAgent = await app.request('/api/public/rooms/' + room.id + '/board/refresh', { method: 'POST' });
+    expect(manualWithoutAgent.status).toBe(400);
+
+    const events = await app.request('/api/public/rooms/' + room.id + '/board/events');
+    expect(events.status).toBe(200);
+    expect(events.headers.get('content-type')).toContain('text/event-stream');
+    const reader = events.body!.getReader();
+    const first = await reader.read();
+    await reader.cancel();
+    const eventText = new TextDecoder().decode(first.value);
+    expect(eventText).toContain('event: board');
+    expect(eventText).toContain('"topic":"設計方針を決める"');
+
+    const page = await (await app.request('/r/' + room.id + '/board')).text();
+    expect(page).toContain('ボード &lt;img src=x onerror=alert(1)&gt;');
+    expect(page).not.toContain('ボード <img src=x');
+    expect(page).toContain('textContent');
+    expect(page).toContain('EventSource');
+
+    const meetingPage = await (await app.request('/r/' + room.id)).text();
+    expect(meetingPage).toContain('id="boardPanel"');
+    expect(meetingPage).toContain('/board?embed=1');
+
+    const closingEvents = await app.request('/api/public/rooms/' + room.id + '/board/events');
+    const closingReader = closingEvents.body!.getReader();
+    await closingReader.read();
+    await manager.deleteRoom(room.id);
+    const finalRead = await Promise.race([
+      closingReader.read(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SSE did not close')), 1000)),
+    ]);
+    if (!finalRead.done) {
+      expect(new TextDecoder().decode(finalRead.value)).toContain('"closed":true');
+      await expect(closingReader.read()).resolves.toMatchObject({ done: true });
+    } else {
+      expect(finalRead.done).toBe(true);
+    }
+
+    await manager.stopAll();
+  });
+
   it('returns 404 for unknown room on public app', async () => {
     const res = await publicApp.request('/r/nonexistent');
     expect(res.status).toBe(404);

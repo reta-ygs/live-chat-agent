@@ -24,6 +24,7 @@ import {
 } from './config.js';
 import type { RecordingAttempt, RecordingSummary } from './livekit/recordingAttempt.js';
 import { LiveKitAgentSession } from './livekit/agentSession.js';
+import { LiveKitVisualizerSession } from './livekit/visualizerSession.js';
 import {
   RecordingService,
   type RecordingInfo,
@@ -41,6 +42,8 @@ import {
 } from './offload/types.js';
 import { createRealtimeProvider } from './providers/index.js';
 import type { RealtimeProvider } from './providers/types.js';
+import { createVisualizerAnalyzer, visualizerBackendForProvider } from './visualizer/analysis.js';
+import { ConversationBoard, type BoardSnapshot } from './visualizer/board.js';
 
 const RECORDING_DRAIN_MS = 12_000;
 const FINISH_TIMEOUT_MS = 90_000;
@@ -121,11 +124,18 @@ interface AgentSettings {
   offload: OffloadSettings;
 }
 
+type ManagedAgentSession = LiveKitAgentSession | LiveKitVisualizerSession;
+
+function effectiveAgentMode(slot: { mode: BotMode; pendingReplacement?: AgentSettings }): BotMode {
+  return slot.pendingReplacement?.mode ?? slot.mode;
+}
+
 interface ManagedAgent extends AgentSettings {
   id: string;
-  agent: LiveKitAgentSession | null;
-  pendingAgent: LiveKitAgentSession | null;
+  agent: ManagedAgentSession | null;
+  pendingAgent: ManagedAgentSession | null;
   pendingJoin: Promise<void> | null;
+  pendingReplacement?: AgentSettings;
   stopping?: Promise<void>;
   joinCancelled: boolean;
   muted: boolean;
@@ -141,6 +151,7 @@ interface ManagedRoom {
   createdAt: string;
   defaults: AgentSettings;
   agents: Map<string, ManagedAgent>;
+  visualizerBoard: ConversationBoard;
   deleting: boolean;
   finish?: RoomFinish;
   recording?: RecordingAttempt;
@@ -196,6 +207,52 @@ export class RoomManager {
     };
   }
 
+  getBoardSnapshot(id: string): BoardSnapshot | null {
+    const room = this.rooms.get(id);
+    return room ? room.visualizerBoard.snapshot() : null;
+  }
+
+  subscribeBoard(id: string, listener: (snapshot: BoardSnapshot) => void): (() => void) | null {
+    const room = this.rooms.get(id);
+    return room ? room.visualizerBoard.subscribe(listener) : null;
+  }
+
+  setBoardTopic(id: string, topic: string): BoardSnapshot {
+    const room = this.activeRoom(id);
+    room.visualizerBoard.setTopic(topic);
+    this.requestBoardUpdateIfActive(room);
+    return room.visualizerBoard.snapshot();
+  }
+
+  setBoardGoal(id: string, goal: string): BoardSnapshot {
+    const room = this.activeRoom(id);
+    room.visualizerBoard.setGoal(goal);
+    this.requestBoardUpdateIfActive(room);
+    return room.visualizerBoard.snapshot();
+  }
+
+  private requestBoardUpdateIfActive(room: ManagedRoom): void {
+    try {
+      this.requestBoardUpdate(room.id);
+    } catch (err) {
+      if (!(err instanceof Error) || !err.message.includes('会話可視化 AI')) throw err;
+    }
+  }
+
+  requestBoardUpdate(id: string): BoardSnapshot {
+    const room = this.activeRoom(id);
+    let requested = false;
+    for (const slot of room.agents.values()) {
+      const session = slot.agent ?? slot.pendingAgent;
+      if (slot.mode === 'visualizer' && session instanceof LiveKitVisualizerSession) {
+        session.requestUpdate();
+        requested = true;
+      }
+    }
+    if (!requested) throw new Error('会話可視化 AI が参加していません。');
+    return room.visualizerBoard.snapshot();
+  }
+
   async createRoom(req: CreateRoomRequest): Promise<RoomSummary> {
     if (this.stopping) {
       throw new Error('RoomManager is shutting down.');
@@ -215,6 +272,7 @@ export class RoomManager {
       createdAt: new Date().toISOString(),
       defaults,
       agents: new Map(),
+      visualizerBoard: new ConversationBoard(),
       deleting: false,
       activeRecording: null,
       recordings: [],
@@ -289,26 +347,40 @@ export class RoomManager {
         [req.enableScreenVision, req.listenToAgents].some(v => v !== undefined && typeof v !== 'boolean')) {
       throw new Error('Invalid agent settings.');
     }
-    const provider = req.provider ?? this.config.defaultProvider;
-    if (!getProviderCredential(provider, this.config)) {
-      throw new Error(`API key for provider "${provider}" is not configured.`);
-    }
     if (req.mode !== undefined && !isBotMode(req.mode)) throw new Error('Invalid mode.');
     if (req.openaiInterruptPreset !== undefined && !isOpenAIInterruptPreset(req.openaiInterruptPreset)) {
       throw new Error('Invalid OpenAI interruption preset.');
     }
-    const voice = resolveVoiceForProvider(provider, req.voice, this.config);
-    if (req.voice !== undefined && req.voice !== voice) throw new Error('Invalid voice.');
+    const mode = req.mode ?? 'casual';
+    let provider = req.provider ?? this.config.defaultProvider;
+    if (mode === 'visualizer') {
+      if (provider === 'gemini-duplex') provider = 'gemini';
+      if (provider === 'openai-live') provider = 'openai';
+    }
+    if (!getProviderCredential(provider, this.config)) {
+      throw new Error(`API key for provider "${provider}" is not configured.`);
+    }
+    const voice = mode === 'visualizer'
+      ? resolveVoiceForProvider(provider, null, this.config)
+      : resolveVoiceForProvider(provider, req.voice, this.config);
+    if (mode !== 'visualizer' && req.voice !== undefined && req.voice !== voice) throw new Error('Invalid voice.');
     const botName = req.botName?.trim() || this.config.defaultBotName;
     const customPrompt = req.customPrompt?.trim() || undefined;
     if (botName.length > 80 || (customPrompt?.length ?? 0) > 12000) throw new Error('Agent settings too long.');
+    const model = mode === 'visualizer'
+      ? visualizerBackendForProvider(provider) === 'openai'
+        ? `${this.config.visualizerOpenaiTranscriptionModel} + ${this.config.visualizerOpenaiAnalysisModel}`
+        : `${this.config.visualizerGeminiTranscriptionModel} + ${this.config.visualizerGeminiAnalysisModel}`
+      : getModelForProvider(provider, this.config);
     return {
       provider, openaiInterruptPreset: req.openaiInterruptPreset ?? this.config.openaiInterruptPreset,
-      model: getModelForProvider(provider, this.config), voice,
-      mode: req.mode ?? 'casual', botName, customPrompt,
-      enableScreenVision: supportsScreenVision(provider) && req.enableScreenVision === true,
-      listenToAgents: req.listenToAgents === true,
-      offload: normalizeOffloadSettings(req.offload, this.config.offload),
+      model, voice,
+      mode, botName, customPrompt,
+      enableScreenVision: mode !== 'visualizer' && supportsScreenVision(provider) && req.enableScreenVision === true,
+      listenToAgents: mode !== 'visualizer' && req.listenToAgents === true,
+      offload: mode === 'visualizer'
+        ? { ...normalizeOffloadSettings(req.offload, this.config.offload), enabled: false }
+        : normalizeOffloadSettings(req.offload, this.config.offload),
     };
   }
 
@@ -329,6 +401,9 @@ export class RoomManager {
   async addAgent(id: string, req: AgentRequest): Promise<RoomSummary> {
     const room = this.activeRoom(id);
     if (room.agents.size >= 4) throw new Error('AI は会議室ごとに4人までです。');
+    if (req.mode === 'visualizer' && [...room.agents.values()].some(slot => effectiveAgentMode(slot) === 'visualizer')) {
+      throw new Error('会話可視化 AI は会議室ごとに1人までです。');
+    }
     const slot: ManagedAgent = {
       ...this.agentSettings(req), id: crypto.randomUUID(), agent: null, pendingAgent: null,
       pendingJoin: null, joinCancelled: false, muted: false, offloadState: initialOffloadState(),
@@ -354,21 +429,29 @@ export class RoomManager {
     }
     if (slot.agent && !replacement) return this.toSummary(room);
     const next = replacement ? this.agentSettings(replacement) : undefined;
+    if ((next?.mode ?? slot.mode) === 'visualizer' && [...room.agents.values()].some(other => other.id !== slot.id && effectiveAgentMode(other) === 'visualizer')) {
+      throw new Error('会話可視化 AI は会議室ごとに1人までです。');
+    }
     const credential = getProviderCredential(next?.provider ?? slot.provider, this.config);
     if (!credential) throw new Error('AI provider is unavailable.');
     const pendingSettings = next ?? slot;
     resolveOffloadSettings(pendingSettings.offload, pendingSettings.provider, this.config);
     slot.joinCancelled = false;
     slot.lastError = undefined;
+    if (next) slot.pendingReplacement = next;
     const start = async () => {
-      if (next) {
-        const previous = slot.agent;
-        slot.agent = null;
-        if (previous) await previous.stop();
-        if (slot.joinCancelled || room.deleting || room.finish) throw new Error('Agent switch cancelled.');
-        Object.assign(slot, next);
+      try {
+        if (next) {
+          const previous = slot.agent;
+          slot.agent = null;
+          if (previous) await previous.stop();
+          if (slot.joinCancelled || room.deleting || room.finish) throw new Error('Agent switch cancelled.');
+          Object.assign(slot, next);
+        }
+        await this.runAgentJoin(id, room, slot, credential);
+      } finally {
+        if (next && slot.pendingReplacement === next) slot.pendingReplacement = undefined;
       }
-      await this.runAgentJoin(id, room, slot, credential);
     };
     slot.pendingJoin = start().catch(err => {
       if (!slot.joinCancelled) slot.lastError = err instanceof Error ? err.message : 'AI startup failed.';
@@ -384,7 +467,7 @@ export class RoomManager {
     slot: ManagedAgent,
     credential: ProviderCredential,
   ): Promise<void> {
-    let agentSession: LiveKitAgentSession | null = null;
+    let agentSession: ManagedAgentSession | null = null;
     try {
       const at = new AccessToken(this.config.livekitApiKey, this.config.livekitApiSecret, {
         identity: `ai-agent-${room.id}-${slot.id}`,
@@ -394,11 +477,10 @@ export class RoomManager {
       at.addGrant({
         room: room.roomName,
         roomJoin: true,
-        canPublish: true,
+        canPublish: slot.mode !== 'visualizer',
         canSubscribe: true,
       });
       const token = await at.toJwt();
-      const apiKey = typeof credential === 'function' ? await credential() : credential;
 
       if (this.rooms.get(id) !== room || room.deleting) {
         throw new Error('Room not found.');
@@ -407,111 +489,155 @@ export class RoomManager {
         throw new Error('Agent join was cancelled.');
       }
 
-      const resolvedOffload = resolveOffloadSettings(slot.offload, slot.provider, this.config);
-      const runtimeToken = {};
-      slot.offloadRuntime = runtimeToken;
-      let realtimeProvider: RealtimeProvider | null = null;
-      let offloadController: OffloadController | null = null;
-      let offloadBridge: OffloadBridge | undefined;
-      if (resolvedOffload.enabled && resolvedOffload.backendProvider && resolvedOffload.backendModel) {
-        const controller = new OffloadController({
-          provider: resolvedOffload.backendProvider,
-          model: resolvedOffload.backendModel,
-          timeoutMs: resolvedOffload.timeoutMs,
-          runBackend: createOffloadBackendRunner(resolvedOffload),
-          deliver: (result) => realtimeProvider?.deliverOffloadResult?.(result),
-          onState: (state) => {
-            if (slot.offloadRuntime === runtimeToken) {
-              slot.offloadState = state;
+      if (slot.mode === 'visualizer') {
+        const backend = visualizerBackendForProvider(slot.provider);
+        if (backend === 'gemini' && typeof credential !== 'string') {
+          throw new Error('Gemini credential is unavailable.');
+        }
+        const analyzer = createVisualizerAnalyzer(backend, credential, this.config);
+        agentSession = new LiveKitVisualizerSession({
+          livekitUrl: this.config.livekitUrl,
+          token,
+          analyzer,
+          board: room.visualizerBoard,
+          customPrompt: slot.customPrompt,
+          updateDebounceMs: this.config.visualizerUpdateDebounceMs,
+          onError: () => {
+            if (
+              this.rooms.get(id) === room &&
+              (slot.agent === agentSession || slot.pendingAgent === agentSession)
+            ) {
+              slot.lastError = '会話可視化の更新に失敗しました。';
             }
-            console.log(
-              `[Offload] agent=${slot.id} status=${state.status} generation=${state.generation} backend=${state.provider}/${state.model}`,
-            );
+          },
+          onDisconnected: (reason) => {
+            if (
+              this.rooms.get(id) === room &&
+              (slot.agent === agentSession || slot.pendingAgent === agentSession)
+            ) {
+              slot.lastError = `LiveKit disconnected: ${reason}`;
+              if (slot.agent === agentSession) {
+                slot.agent = null;
+              }
+            }
           },
         });
-        offloadController = controller;
-        offloadBridge = {
-          start: (request, callId) => controller.start(request, callId),
-          cancel: (callId, reason) => controller.cancel(callId, reason),
-        };
       } else {
-        slot.offloadState = initialOffloadState();
-      }
-      const instructionLines = [
-        buildSystemInstruction(slot.mode, slot.customPrompt),
-        'あなたの参加者名は「' + slot.botName + '」です。',
-        '他の AI の発言に応答するのは、人間からその発言へのコメントを求められた場合だけにしてください。',
-        '他の AI への呼びかけには応答せず、参加者が話し終わるまで待ってください。',
-        '他の AI に質問を返したり、同じ意見を繰り返したりしないでください。',
-      ];
-      if (offloadController) {
-        instructionLines.push(
-          `深い推論、複雑な比較検討、最新情報の調査が必要になったら ${OFFLOAD_TOOL_NAME} を呼び出し、依頼後は結果を待たずに自然なつなぎ応答や聞き返しで会話を続けてください。`,
-          '思考オフロード中に話題が変わった場合や参加者が中止を求めた場合は、古い結果を使わず ' + CANCEL_OFFLOAD_TOOL_NAME + ' を呼び出してキャンセルしてください。',
-          '思考オフロードの結果通知が届いたら、人間の発話を遮らない自然なタイミングで要点だけを音声向けに共有してください。',
-        );
-      }
+        const apiKey = typeof credential === 'function' ? await credential() : credential;
+        if (this.rooms.get(id) !== room || room.deleting) {
+          throw new Error('Room not found.');
+        }
+        if (room.finish || slot.joinCancelled) {
+          throw new Error('Agent join was cancelled.');
+        }
+        const resolvedOffload = resolveOffloadSettings(slot.offload, slot.provider, this.config);
+        const runtimeToken = {};
+        slot.offloadRuntime = runtimeToken;
+        let realtimeProvider: RealtimeProvider | null = null;
+        let offloadController: OffloadController | null = null;
+        let offloadBridge: OffloadBridge | undefined;
+        if (resolvedOffload.enabled && resolvedOffload.backendProvider && resolvedOffload.backendModel) {
+          const controller = new OffloadController({
+            provider: resolvedOffload.backendProvider,
+            model: resolvedOffload.backendModel,
+            timeoutMs: resolvedOffload.timeoutMs,
+            runBackend: createOffloadBackendRunner(resolvedOffload),
+            deliver: (result) => realtimeProvider?.deliverOffloadResult?.(result),
+            onState: (state) => {
+              if (slot.offloadRuntime === runtimeToken) {
+                slot.offloadState = state;
+              }
+              console.log(
+                `[Offload] agent=${slot.id} status=${state.status} generation=${state.generation} backend=${state.provider}/${state.model}`,
+              );
+            },
+          });
+          offloadController = controller;
+          offloadBridge = {
+            start: (request, callId) => controller.start(request, callId),
+            cancel: (callId, reason) => controller.cancel(callId, reason),
+          };
+        } else {
+          slot.offloadState = initialOffloadState();
+        }
+        const instructionLines = [
+          buildSystemInstruction(slot.mode, slot.customPrompt),
+          'あなたの参加者名は「' + slot.botName + '」です。',
+          '他の AI の発言に応答するのは、人間からその発言へのコメントを求められた場合だけにしてください。',
+          '他の AI への呼びかけには応答せず、参加者が話し終わるまで待ってください。',
+          '他の AI に質問を返したり、同じ意見を繰り返したりしないでください。',
+        ];
+        if (offloadController) {
+          instructionLines.push(
+            `深い推論、複雑な比較検討、最新情報の調査が必要になったら ${OFFLOAD_TOOL_NAME} を呼び出し、依頼後は結果を待たずに自然なつなぎ応答や聞き返しで会話を続けてください。`,
+            '思考オフロード中に話題が変わった場合や参加者が中止を求めた場合は、古い結果を使わず ' + CANCEL_OFFLOAD_TOOL_NAME + ' を呼び出してキャンセルしてください。',
+            '思考オフロードの結果通知が届いたら、人間の発話を遮らない自然なタイミングで要点だけを音声向けに共有してください。',
+          );
+        }
 
-      const provider = createRealtimeProvider(slot.provider, {
-        apiKey,
-        model: slot.model,
-        voice: slot.voice,
-        systemInstruction: instructionLines.join('\n'),
-        speechEagerness: slot.mode === 'assistant' ? 'low' : 'medium',
-        allowInterruption: this.config.allowInterruption,
-        silenceDurationMs: this.config.silenceDurationMs,
-        prefixPaddingMs: this.config.prefixPaddingMs,
-        openaiInterruptPreset: slot.openaiInterruptPreset,
-        openaiInterruptMs: this.config.openaiInterruptMs,
-        openaiSemanticEagerness: this.config.openaiSemanticEagerness,
-        offload: offloadBridge,
-        onAudio: (pcm24k) => {
-          agentSession?.enqueuePcm24k(pcm24k);
-        },
-        onInterrupted: () => agentSession?.interruptPlayback(),
-        onError: (err) => {
-          if (
-            this.rooms.get(id) === room &&
-            (slot.agent === agentSession || slot.pendingAgent === agentSession)
-          ) {
-            slot.lastError = err instanceof Error ? err.message : String(err);
-          }
-        },
-        onClose: (reason) => {
-          const isCurrentRoom = this.rooms.get(id) === room;
-          if (isCurrentRoom && slot.agent === agentSession) {
-            slot.lastError = `AI provider closed: ${reason}`;
-            void this.leaveAgent(id, slot.id).catch(() => {});
-          } else if (isCurrentRoom && slot.pendingAgent === agentSession) {
-            slot.lastError = `AI provider closed: ${reason}`;
-            void agentSession?.stop().catch(() => {});
-          } else {
-            void agentSession?.stop().catch(() => {});
-          }
-        },
-      });
-      realtimeProvider = provider;
-
-      agentSession = new LiveKitAgentSession({
-        livekitUrl: this.config.livekitUrl,
-        token,
-        provider,
-        enableScreenVision: slot.enableScreenVision,
-        listenToAgents: slot.listenToAgents,
-        allowInterruption: this.config.allowInterruption,
-        screenVisionIntervalMs: this.config.screenVisionIntervalMs,
-        onDisconnected: (reason) => {
-          if (
-            this.rooms.get(id) === room &&
-            (slot.agent === agentSession || slot.pendingAgent === agentSession)
-          ) {
-            slot.lastError = `LiveKit disconnected: ${reason}`;
-            if (slot.agent === agentSession) {
-              slot.agent = null;
+        let voiceSession: LiveKitAgentSession | null = null;
+        const provider = createRealtimeProvider(slot.provider, {
+          apiKey,
+          model: slot.model,
+          voice: slot.voice,
+          systemInstruction: instructionLines.join('\n'),
+          speechEagerness: slot.mode === 'assistant' ? 'low' : 'medium',
+          allowInterruption: this.config.allowInterruption,
+          silenceDurationMs: this.config.silenceDurationMs,
+          prefixPaddingMs: this.config.prefixPaddingMs,
+          openaiInterruptPreset: slot.openaiInterruptPreset,
+          openaiInterruptMs: this.config.openaiInterruptMs,
+          openaiSemanticEagerness: this.config.openaiSemanticEagerness,
+          offload: offloadBridge,
+          onAudio: (pcm24k) => {
+            voiceSession?.enqueuePcm24k(pcm24k);
+          },
+          onInterrupted: () => voiceSession?.interruptPlayback(),
+          onError: (err) => {
+            if (
+              this.rooms.get(id) === room &&
+              (slot.agent === voiceSession || slot.pendingAgent === voiceSession)
+            ) {
+              slot.lastError = err instanceof Error ? err.message : String(err);
             }
-          }
-        },
-      });
+          },
+          onClose: (reason) => {
+            const isCurrentRoom = this.rooms.get(id) === room;
+            if (isCurrentRoom && slot.agent === voiceSession) {
+              slot.lastError = `AI provider closed: ${reason}`;
+              void this.leaveAgent(id, slot.id).catch(() => {});
+            } else if (isCurrentRoom && slot.pendingAgent === voiceSession) {
+              slot.lastError = `AI provider closed: ${reason}`;
+              void voiceSession?.stop().catch(() => {});
+            } else {
+              void voiceSession?.stop().catch(() => {});
+            }
+          },
+        });
+        realtimeProvider = provider;
+
+        voiceSession = new LiveKitAgentSession({
+          livekitUrl: this.config.livekitUrl,
+          token,
+          provider,
+          enableScreenVision: slot.enableScreenVision,
+          listenToAgents: slot.listenToAgents,
+          allowInterruption: this.config.allowInterruption,
+          screenVisionIntervalMs: this.config.screenVisionIntervalMs,
+          onDisconnected: (reason) => {
+            if (
+              this.rooms.get(id) === room &&
+              (slot.agent === voiceSession || slot.pendingAgent === voiceSession)
+            ) {
+              slot.lastError = `LiveKit disconnected: ${reason}`;
+              if (slot.agent === voiceSession) {
+                slot.agent = null;
+              }
+            }
+          },
+        });
+        agentSession = voiceSession;
+      }
 
       if (slot.muted) agentSession.setMuted(true);
       slot.pendingAgent = agentSession;
@@ -613,6 +739,7 @@ export class RoomManager {
     const room = this.activeRoom(id);
     const slot = !agentId && !room.agents.size ? undefined : this.slot(room, agentId);
     const settings = slot ?? room.defaults;
+    if (enabled && settings.mode === 'visualizer') throw new Error('Visualizer does not support video frames.');
     if (enabled && !supportsScreenVision(settings.provider)) throw new Error('Provider does not support video frames.');
     if (slot?.pendingJoin || slot?.stopping) throw new Error('Agent is busy.');
     slot?.agent?.setScreenVision(enabled);
@@ -623,6 +750,7 @@ export class RoomManager {
   sendText(id: string, text: string, agentId?: string): void {
     const slot = this.slot(this.activeRoom(id), agentId);
     if (!slot.agent) throw new Error('AI agent is not active in this room.');
+    if (slot.mode === 'visualizer') throw new Error('Visualizer does not support interactive text input.');
     if (!supportsTextInput(slot.provider)) throw new Error('Provider does not support text input.');
     const trimmed = text.trim();
     if (!trimmed) throw new Error('Text cannot be empty.');
@@ -900,6 +1028,7 @@ export class RoomManager {
       this.rooms.delete(id);
     }
 
+    room.visualizerBoard.close();
     const detached = this.detachRecording(room);
     const attemptId = this.deletionByRoom.get(id);
     const deletePromise = (async () => {
@@ -974,10 +1103,10 @@ export class RoomManager {
       model: slot.model, voice: slot.voice, mode: slot.mode,
       botName: slot.botName, customPrompt: slot.customPrompt, listenToAgents: slot.listenToAgents,
       connected: !!slot.agent, joining: !!slot.pendingJoin, leaving: !!slot.stopping,
-      muted: slot.muted, enableScreenVision: slot.enableScreenVision, lastError: slot.lastError,
+      muted: slot.mode === 'visualizer' ? true : slot.muted, enableScreenVision: slot.enableScreenVision, lastError: slot.lastError,
       offload: slot.offload, offloadState: slot.offloadState,
-      supportsScreenVision: supportsScreenVision(slot.provider),
-      supportsTextInput: supportsTextInput(slot.provider),
+      supportsScreenVision: slot.mode !== 'visualizer' && supportsScreenVision(slot.provider),
+      supportsTextInput: slot.mode !== 'visualizer' && supportsTextInput(slot.provider),
     }));
     const first = agents[0] ?? room.defaults;
     return {
@@ -994,10 +1123,10 @@ export class RoomManager {
       mode: first.mode,
       botName: first.botName,
       agentConnected: agents.some(agent => agent.connected),
-      muted: agents[0]?.muted ?? false,
+      muted: agents[0]?.mode === 'visualizer' ? true : agents[0]?.muted ?? false,
       screenVisionEnabled: first.enableScreenVision,
-      supportsScreenVision: supportsScreenVision(first.provider),
-      supportsTextInput: supportsTextInput(first.provider),
+      supportsScreenVision: first.mode !== 'visualizer' && supportsScreenVision(first.provider),
+      supportsTextInput: first.mode !== 'visualizer' && supportsTextInput(first.provider),
       activeRecording: room.activeRecording ?? undefined,
       finishPhase: room.finish?.phase,
       recordingAttempt: room.recording?.summary(),
