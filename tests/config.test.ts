@@ -15,6 +15,26 @@ describe('loadConfig', () => {
     expect(cfg.publicPort).toBe(8081);
     expect(cfg.publicBaseUrl).toBe('https://ai-meet.reta.dev');
     expect(cfg.r2).toBeUndefined();
+    expect(cfg.visualizerGeminiTranscriptionModel).toBe('gemini-2.5-flash');
+    expect(cfg.visualizerOpenaiTranscriptionModel).toBe('gpt-4o-mini-transcribe');
+    expect(cfg.visualizerOpenaiAnalysisModel).toBe('gpt-4.1-mini');
+    expect(cfg.visualizerUpdateDebounceMs).toBe(6000);
+  });
+
+  it('allows visualizer standard model names and debounce to be overridden', () => {
+    const cfg = loadConfig({
+      GEMINI_API_KEY: 'test-key',
+      VISUALIZER_GEMINI_TRANSCRIBE_MODEL: 'gemini-custom-transcribe',
+      VISUALIZER_GEMINI_ANALYSIS_MODEL: 'gemini-custom-analysis',
+      VISUALIZER_OPENAI_TRANSCRIBE_MODEL: 'openai-custom-transcribe',
+      VISUALIZER_OPENAI_ANALYSIS_MODEL: 'openai-custom-analysis',
+      VISUALIZER_UPDATE_DEBOUNCE_MS: '8000',
+    });
+    expect(cfg.visualizerGeminiTranscriptionModel).toBe('gemini-custom-transcribe');
+    expect(cfg.visualizerGeminiAnalysisModel).toBe('gemini-custom-analysis');
+    expect(cfg.visualizerOpenaiTranscriptionModel).toBe('openai-custom-transcribe');
+    expect(cfg.visualizerOpenaiAnalysisModel).toBe('openai-custom-analysis');
+    expect(cfg.visualizerUpdateDebounceMs).toBe(8000);
   });
 
   it('parses optional R2 recording config when all keys are set', () => {

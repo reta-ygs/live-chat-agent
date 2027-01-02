@@ -363,6 +363,111 @@ export function createPublicApp(
     return c.json(info);
   });
 
+  app.get('/api/public/rooms/:id/board', (c) => {
+    const snapshot = rooms.getBoardSnapshot(c.req.param('id'));
+    if (!snapshot) return c.json({ error: 'Room not found' }, 404);
+    return c.json(snapshot);
+  });
+
+  app.post('/api/public/rooms/:id/board/topic', async (c) => {
+    if (c.req.header('Sec-Fetch-Site') === 'cross-site') return c.json({ error: 'Cross-site request.' }, 403);
+    if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return c.json({ error: 'JSON required.' }, 415);
+    }
+    const body = await c.req.json<{ topic?: unknown }>().catch(() => null);
+    if (!body || typeof body.topic !== 'string' || !body.topic.trim() || body.topic.length > 240) {
+      return c.json({ error: 'Invalid topic.' }, 400);
+    }
+    try {
+      return c.json(rooms.setBoardTopic(c.req.param('id'), body.topic));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Board update failed.';
+      return c.json({ error: message }, message.includes('not found') ? 404 : 400);
+    }
+  });
+
+  app.post('/api/public/rooms/:id/board/goal', async (c) => {
+    if (c.req.header('Sec-Fetch-Site') === 'cross-site') return c.json({ error: 'Cross-site request.' }, 403);
+    if (c.req.header('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return c.json({ error: 'JSON required.' }, 415);
+    }
+    const body = await c.req.json<{ goal?: unknown }>().catch(() => null);
+    if (!body || typeof body.goal !== 'string' || !body.goal.trim() || body.goal.length > 500) {
+      return c.json({ error: 'Invalid goal.' }, 400);
+    }
+    try {
+      return c.json(rooms.setBoardGoal(c.req.param('id'), body.goal));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Board update failed.';
+      return c.json({ error: message }, message.includes('not found') ? 404 : 400);
+    }
+  });
+
+  app.post('/api/public/rooms/:id/board/refresh', async (c) => {
+    if (c.req.header('Sec-Fetch-Site') === 'cross-site') return c.json({ error: 'Cross-site request.' }, 403);
+    try {
+      return c.json(rooms.requestBoardUpdate(c.req.param('id')), 202);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Board refresh failed.';
+      return c.json({ error: message }, message.includes('not found') ? 404 : 400);
+    }
+  });
+
+  app.get('/api/public/rooms/:id/board/events', (c) => {
+    const id = c.req.param('id');
+    const initial = rooms.getBoardSnapshot(id);
+    if (!initial) return c.json({ error: 'Room not found' }, 404);
+    const encoder = new TextEncoder();
+    let unsubscribe: (() => void) | null = null;
+    let keepalive: ReturnType<typeof setInterval> | undefined;
+    let closed = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(keepalive);
+          unsubscribe?.();
+        };
+        const write = (snapshot: unknown) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(`event: board\ndata: ${JSON.stringify(snapshot)}\n\n`));
+            if ((snapshot as { closed?: boolean }).closed) {
+              cleanup();
+              controller.close();
+            }
+          } catch {
+            cleanup();
+          }
+        };
+        write(initial);
+        unsubscribe = rooms.subscribeBoard(id, write);
+        keepalive = setInterval(() => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(': keepalive\n\n'));
+          } catch {
+            cleanup();
+          }
+        }, 25000);
+      },
+      cancel: () => {
+        closed = true;
+        clearInterval(keepalive);
+        unsubscribe?.();
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      },
+    });
+  });
+
   app.post('/api/public/rooms/:id/token', async (c) => {
     const id = c.req.param('id');
     const body: { name?: string } = await c.req.json<{ name?: string }>().catch(() => ({}));
@@ -381,6 +486,14 @@ export function createPublicApp(
       return c.html(NOT_FOUND_HTML, 404);
     }
     return c.html(PUBLIC_ROOM_HTML(info.id, info.title));
+  });
+
+  app.get('/r/:id/board', (c) => {
+    const info = rooms.getPublicRoomInfo(c.req.param('id'));
+    if (!info) {
+      return c.html(NOT_FOUND_HTML, 404);
+    }
+    return c.html(BOARD_HTML(info.id, info.title));
   });
 
   app.get('/', (c) =>
@@ -474,7 +587,7 @@ const ADMIN_HTML = `<!doctype html>
       </div>
     </div>
     <div class="row">
-      <div>
+      <div id="voiceField">
         <label for="voice">声</label>
         <select id="voice"></select>
       </div>
@@ -489,11 +602,11 @@ const ADMIN_HTML = `<!doctype html>
       <input id="screenVision" type="checkbox" />
       画面共有の読み取りを有効にする（Gemini Live）
     </label>
-    <label class="checkbox">
+    <label id="listenLabel" class="checkbox">
       <input id="listenToAgents" type="checkbox" />
       他の AI の発言を聞く（人間の発話後に1回だけ）
     </label>
-    <p class="hint">他の AI の音声も選択したモデルに送信します。<br>オンでも最初の1人の発話だけを最長12秒間聞きます。</p>
+    <p id="listenHint" class="hint">他の AI の音声も選択したモデルに送信します。<br>オンでも最初の1人の発話だけを最長12秒間聞きます。</p>
     <p id="liveNotice" hidden>ミュート中も接続時間に応じて課金されます。<br>バックエンドへの依頼には追加料金がかかることがあります。</p>
     <div class="presets">
       <label for="presetName">プリセット名</label>
@@ -535,18 +648,35 @@ const ADMIN_HTML = `<!doctype html>
     let cfg = null;
     const $ = (id) => document.getElementById(id);
 
+    function updateModeUi() {
+      const visualizer = $('mode').value === 'visualizer';
+      const p = $('provider').value;
+      $('voiceField').hidden = visualizer;
+      $('voice').disabled = visualizer;
+      $('listenLabel').hidden = visualizer;
+      $('listenHint').hidden = visualizer;
+      if (visualizer) {
+        $('screenVision').disabled = true;
+        $('screenVisionLabel').hidden = true;
+        $('liveNotice').hidden = true;
+        $('customPrompt').placeholder = '例: 本題は新機能の設計方針を決めること。脱線したら優しく戻して';
+      } else {
+        $('screenVision').disabled = !cfg.screenVisionProviders.includes(p);
+        $('screenVisionLabel').hidden = $('screenVision').disabled;
+        $('liveNotice').hidden = p !== 'openai-live' && p !== 'gemini-duplex';
+        $('customPrompt').placeholder = $('screenVision').disabled
+          ? '例: 議論の最後に決定事項をまとめてください'
+          : '例: 画面共有のアーキテクチャ図を見ながら議論してください';
+      }
+    }
+
     function populateVoices() {
       const p = $('provider').value;
       const voices = cfg.voices[p] || [];
-      $('screenVision').disabled = !cfg.screenVisionProviders.includes(p);
-      $('screenVisionLabel').hidden = $('screenVision').disabled;
-      $('liveNotice').hidden = p !== 'openai-live' && p !== 'gemini-duplex';
-      $('customPrompt').placeholder = $('screenVision').disabled
-        ? '例: 議論の最後に決定事項をまとめてください'
-        : '例: 画面共有のアーキテクチャ図を見ながら議論してください';
       const names = { harema: 'harema（日本語・女性）', shida: 'shida（日本語・男性）' };
       $('voice').innerHTML = voices.map((v) => \`<option value="\${v}">\${names[v] || v}</option>\`).join('');
       if (cfg.defaultVoices[p]) $('voice').value = cfg.defaultVoices[p];
+      updateModeUi();
     }
 
     async function loadConfig() {
@@ -604,7 +734,8 @@ const ADMIN_HTML = `<!doctype html>
 
     function agentControls(r, a) {
       const path = '/api/rooms/' + r.id + '/agents/' + a.id + '/';
-      const state = a.leaving ? '退出中' : a.joining ? '接続中' : !a.connected ? '退出済み' : a.muted ? 'ミュート中' : '参加中';
+      const visualizer = a.mode === 'visualizer';
+      const state = a.leaving ? '退出中' : a.joining ? '接続中' : !a.connected ? '退出済み' : visualizer ? '無発話で可視化中' : a.muted ? 'ミュート中' : '参加中';
       const button = (label, action, body = '{}') =>
         \`<button class="secondary" onclick="doAction('\${path}\${action}', 'POST', \${body})">\${label}</button>\`;
       const actions = [];
@@ -612,21 +743,21 @@ const ADMIN_HTML = `<!doctype html>
         actions.push(button(a.joining ? '接続を中止' : '退出', 'leave'));
       }
       if (!a.leaving && !r.finishPhase) {
-        if (a.connected) {
+        if (a.connected && !visualizer) {
           actions.push(button(a.muted ? 'ミュート解除' : 'ミュート', 'mute', '{muted:' + !a.muted + '}'));
           if (a.supportsTextInput) actions.push(\`<button class="secondary" onclick="sendSay('\${path}')">テキストで指示</button>\`);
         }
         if (!a.joining) {
           if (!a.connected) actions.push(button('再参加', 'join'));
           actions.push(\`<button class="secondary" onclick="editAgent('\${r.id}','\${a.id}')">モデル・設定変更</button>\`);
-          actions.push(button('AI の声: ' + (a.listenToAgents ? '聞く' : '聞かない'), 'listen', '{enabled:' + !a.listenToAgents + '}'));
-          if (a.supportsScreenVision) actions.push(button('画面読取: ' + (a.enableScreenVision ? 'ON' : 'OFF'), 'vision', '{enabled:' + !a.enableScreenVision + '}'));
+          if (!visualizer) actions.push(button('AI の声: ' + (a.listenToAgents ? '聞く' : '聞かない'), 'listen', '{enabled:' + !a.listenToAgents + '}'));
+          if (!visualizer && a.supportsScreenVision) actions.push(button('画面読取: ' + (a.enableScreenVision ? 'ON' : 'OFF'), 'vision', '{enabled:' + !a.enableScreenVision + '}'));
           if (!a.connected) actions.push(button('一覧から削除', 'remove'));
         }
       }
       return \`<div class="agent">
         <strong>\${escapeText(a.botName)}</strong> <span class="badge \${a.connected ? 'ok' : ''}">\${state}</span>
-        <div class="hint">\${escapeText(a.model)} ・ \${escapeText(a.voice)} ・ \${escapeText(cfg.modes?.find(m => m.id === a.mode)?.label || a.mode)}</div>
+        <div class="hint">\${escapeText(a.model)}\${visualizer ? '' : ' ・ ' + escapeText(a.voice)} ・ \${escapeText(cfg.modes?.find(m => m.id === a.mode)?.label || a.mode)}</div>
         <div class="actions">\${actions.join('')}</div>
         \${a.lastError ? '<div class="error">' + escapeText(a.lastError) + '</div>' : ''}
       </div>\`;
@@ -731,6 +862,10 @@ const ADMIN_HTML = `<!doctype html>
             <a href="\${r.joinUrl}" target="_blank" rel="noopener">\${r.joinUrl}</a>
             <button class="secondary" onclick="navigator.clipboard.writeText('\${r.joinUrl}')">URL コピー</button>
           </div>
+          <div class="url-box">
+            <a href="\${escapeText(r.joinUrl + '/board')}" target="_blank" rel="noopener">\${escapeText(r.joinUrl + '/board')}</a>
+            <button class="secondary" onclick="navigator.clipboard.writeText('\${r.joinUrl}/board')">ボードURLコピー</button>
+          </div>
           <div class="actions">
             \${r.finishPhase && r.finishPhase !== 'review' ? '' : r.recordingAttempt
               ? recordingControls(r.recordingAttempt, term)
@@ -766,14 +901,15 @@ const ADMIN_HTML = `<!doctype html>
     };
 
     function readSettings() {
+      const visualizer = $('mode').value === 'visualizer';
       return {
         botName: $('botName').value.trim(),
         provider: $('provider').value,
         voice: $('voice').value,
         mode: $('mode').value,
         customPrompt: $('customPrompt').value,
-        enableScreenVision: !$('screenVision').disabled && $('screenVision').checked,
-        listenToAgents: $('listenToAgents').checked,
+        enableScreenVision: !visualizer && !$('screenVision').disabled && $('screenVision').checked,
+        listenToAgents: !visualizer && $('listenToAgents').checked,
       };
     }
 
@@ -786,6 +922,7 @@ const ADMIN_HTML = `<!doctype html>
       $('screenVision').checked = settings?.enableScreenVision === true;
       $('listenToAgents').checked = settings?.listenToAgents === true;
       $('customPrompt').value = settings?.customPrompt || '';
+      updateModeUi();
     }
 
     function updatePresets(index = -1) {
@@ -884,6 +1021,7 @@ const ADMIN_HTML = `<!doctype html>
     $('submitAgent').addEventListener('click', () => invite(editing.roomId, editing.agentId, readSettings(), true));
     $('cancelAgent').addEventListener('click', () => $('agentDialog').close());
     $('provider').addEventListener('change', populateVoices);
+    $('mode').addEventListener('change', updateModeUi);
     $('createBtn').addEventListener('click', async () => {
       $('error').textContent = '';
       $('createBtn').disabled = true;
@@ -986,6 +1124,251 @@ const ADMIN_HTML = `<!doctype html>
 </body>
 </html>`;
 
+function BOARD_HTML(roomId: string, title: string): string {
+  const safeTitle = escapeHtml(title);
+  const safeId = escapeHtml(roomId);
+  return `<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeTitle} - 会話ボード</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0f1117; --card:#181c26; --border:#2a3142; --fg:#e6eaf2; --muted:#9aa4b8; --accent:#5b8cff; --danger:#e55353; --ok:#3fb950; --warn:#d29922; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); min-height:100vh; }
+    header { padding:14px 18px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:12px; position:sticky; top:0; background:var(--bg); z-index:2; }
+    header strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    main { max-width:1120px; margin:0 auto; padding:18px; display:grid; gap:14px; }
+    body.embed header { display:none; }
+    body.embed main { padding:10px; gap:10px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    input { flex:1; min-width:180px; background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:9px 11px; }
+    button, .button-link { border:none; border-radius:8px; padding:8px 12px; font-size:.88rem; cursor:pointer; background:var(--accent); color:#fff; font-weight:600; text-decoration:none; display:inline-block; }
+    button.secondary, .button-link { background:var(--border); color:var(--fg); }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .muted { color:var(--muted); font-size:.86rem; }
+    .error { color:#ff8080; font-size:.88rem; }
+    .pill { border-radius:999px; padding:4px 9px; font-size:.78rem; font-weight:700; background:var(--border); color:var(--muted); white-space:nowrap; }
+    .pill.ok { background:rgba(63,185,80,.18); color:var(--ok); }
+    .pill.warn { background:rgba(210,153,34,.18); color:var(--warn); }
+    .pill.danger { background:rgba(229,83,83,.2); color:#ff8585; }
+    .grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+    @media (max-width:800px) { .grid { grid-template-columns:1fr; } }
+    h2 { font-size:1rem; margin:0 0 10px; }
+    h3 { font-size:.9rem; margin:0 0 8px; color:var(--muted); }
+    ul { list-style:none; padding:0; margin:0; display:grid; gap:8px; }
+    li { border-left:3px solid var(--border); padding:6px 8px; overflow-wrap:anywhere; }
+    li.active { border-color:var(--accent); }
+    li.done { border-color:var(--ok); }
+    li.offtrack { border-color:var(--warn); }
+    .topic-title { font-weight:700; margin-bottom:3px; }
+    .topic-meta { color:var(--muted); font-size:.78rem; margin-top:4px; }
+    .deviation { border-width:2px; }
+    .deviation.ok { border-color:rgba(63,185,80,.65); }
+    .deviation.warn { border-color:rgba(210,153,34,.8); }
+    .deviation.danger { border-color:rgba(229,83,83,.8); }
+    .hint { margin-top:8px; padding:9px; border-radius:8px; background:var(--bg); }
+    details { margin-top:4px; }
+    summary { cursor:pointer; color:var(--muted); }
+    .line { padding:7px 0; border-top:1px solid var(--border); overflow-wrap:anywhere; }
+    .speaker { color:var(--accent); font-weight:700; margin-right:6px; }
+    .time { color:var(--muted); font-size:.76rem; margin-left:6px; }
+    #emptyState { padding:24px; text-align:center; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>${safeTitle} ・ 会話ボード</strong>
+    <span class="row" style="margin:0"><span id="conn" class="pill">接続中</span><a class="button-link" href="/r/${safeId}" target="_blank" rel="noopener">会議画面</a></span>
+  </header>
+  <main>
+    <div id="inactive" class="card" hidden>会話可視化 AI は現在参加していません。参加すると文字起こしとボード更新を開始します。</div>
+    <section class="card">
+      <h2>本題・ゴール</h2>
+      <div class="row">
+        <input id="topicInput" maxlength="240" placeholder="会議の本題を入力" aria-label="会議の本題" />
+        <button id="saveTopic">本題を保存</button>
+        <button id="refreshNow" class="secondary">手動更新</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input id="goalInput" maxlength="500" placeholder="到達したいゴールを入力" aria-label="会議のゴール" />
+        <button id="saveGoal">ゴールを保存</button>
+      </div>
+      <div id="actionError" class="error" role="alert"></div>
+    </section>
+    <section id="deviation" class="card deviation">
+      <div class="row" style="justify-content:space-between"><h2 style="margin:0">脱線インジケーター</h2><span id="deviationStatus" class="pill"></span></div>
+      <div id="deviationReason" class="muted"></div>
+      <div id="deviationHint" class="hint" hidden></div>
+    </section>
+    <section class="card">
+      <h2>トピックフロー</h2>
+      <ul id="topics"></ul>
+      <div id="topicsEmpty" class="muted">発話が整理されると表示されます。</div>
+    </section>
+    <div class="grid">
+      <section class="card"><h3>決定事項</h3><ul id="decisions"></ul><div id="decisionsEmpty" class="muted">まだありません。</div></section>
+      <section class="card"><h3>論点・質問</h3><ul id="questions"></ul><div id="questionsEmpty" class="muted">まだありません。</div></section>
+      <section class="card"><h3>未解決事項</h3><ul id="unresolved"></ul><div id="unresolvedEmpty" class="muted">まだありません。</div></section>
+    </div>
+    <section class="card">
+      <details open>
+        <summary>話者別文字起こしタイムライン</summary>
+        <div id="transcript"></div>
+        <div id="transcriptEmpty" class="muted" style="margin-top:8px">発話を待っています。</div>
+      </details>
+    </section>
+    <div id="updated" class="muted"></div>
+  </main>
+  <script>
+    const roomId = ${JSON.stringify(roomId)};
+    if (new URLSearchParams(location.search).get('embed') === '1') document.body.classList.add('embed');
+    const $ = (id) => document.getElementById(id);
+    let currentBoard = null;
+
+    function node(tag, className, text) {
+      const el = document.createElement(tag);
+      if (className) el.className = className;
+      if (text !== undefined) el.textContent = text;
+      return el;
+    }
+
+    function fillList(id, items, emptyId) {
+      const list = $(id);
+      list.replaceChildren();
+      for (const item of items || []) {
+        list.appendChild(node('li', '', item));
+      }
+      $(emptyId).hidden = !!(items && items.length);
+    }
+
+    function deviationLabel(status) {
+      if (status === 'off_track') return ['脱線中', 'danger'];
+      if (status === 'slightly_off') return ['やや逸れ気味', 'warn'];
+      return ['本題どおり', 'ok'];
+    }
+
+    function render(board) {
+      currentBoard = board;
+      $('inactive').hidden = !!board.active;
+      if (document.activeElement !== $('topicInput')) $('topicInput').value = board.topic || '';
+      if (document.activeElement !== $('goalInput')) $('goalInput').value = board.goal || '';
+      const deviation = deviationLabel(board.deviation?.status);
+      $('deviationStatus').textContent = deviation[0];
+      $('deviationStatus').className = 'pill ' + deviation[1];
+      $('deviation').className = 'card deviation ' + deviation[1];
+      $('deviationReason').textContent = board.deviation?.reason || '会話の流れを解析しています。';
+      $('deviationHint').hidden = !board.deviation?.hint;
+      $('deviationHint').textContent = board.deviation?.hint ? '声かけ例: ' + board.deviation.hint : '';
+      const topics = $('topics');
+      topics.replaceChildren();
+      for (const topic of board.topics || []) {
+        const item = node('li', topic.status || 'active');
+        item.appendChild(node('div', 'topic-title', topic.title));
+        if (topic.summary) item.appendChild(node('div', '', topic.summary));
+        const meta = [];
+        if (topic.status === 'active') meta.push('進行中');
+        if (topic.status === 'done') meta.push('完了');
+        if (topic.status === 'offtrack') meta.push('脱線枝');
+        if (topic.speakers && topic.speakers.length) meta.push('話者: ' + topic.speakers.join(', '));
+        if (meta.length) item.appendChild(node('div', 'topic-meta', meta.join(' ・ ')));
+        topics.appendChild(item);
+      }
+      $('topicsEmpty').hidden = !!(board.topics && board.topics.length);
+      fillList('decisions', board.decisions, 'decisionsEmpty');
+      fillList('questions', board.questions, 'questionsEmpty');
+      fillList('unresolved', board.unresolved, 'unresolvedEmpty');
+      const transcript = $('transcript');
+      transcript.replaceChildren();
+      for (const entry of (board.transcript || []).slice(-80)) {
+        const line = node('div', 'line');
+        line.appendChild(node('span', 'speaker', entry.speaker));
+        line.appendChild(document.createTextNode(entry.text));
+        try {
+          line.appendChild(node('span', 'time', new Date(entry.at).toLocaleTimeString('ja-JP')));
+        } catch {}
+        transcript.appendChild(line);
+      }
+      $('transcriptEmpty').hidden = !!(board.transcript && board.transcript.length);
+      $('updated').textContent = '最終更新: ' + new Date(board.updatedAt).toLocaleTimeString('ja-JP') + (board.pending ? ' ・ 構造化更新中' : '');
+      if (board.error) $('actionError').textContent = board.error;
+      else if ($('actionError').dataset.transient !== '1') $('actionError').textContent = '';
+    }
+
+    async function post(path, body) {
+      $('actionError').dataset.transient = '';
+      $('actionError').textContent = '';
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '更新できませんでした。');
+      if (data && typeof data.version === 'number') render(data);
+      return data;
+    }
+
+    $('saveTopic').addEventListener('click', async () => {
+      try {
+        $('saveTopic').disabled = true;
+        await post('/api/public/rooms/' + encodeURIComponent(roomId) + '/board/topic', { topic: $('topicInput').value });
+      } catch (e) {
+        $('actionError').dataset.transient = '1';
+        $('actionError').textContent = e.message || '本題を保存できませんでした。';
+      } finally {
+        $('saveTopic').disabled = false;
+      }
+    });
+
+    $('saveGoal').addEventListener('click', async () => {
+      try {
+        $('saveGoal').disabled = true;
+        await post('/api/public/rooms/' + encodeURIComponent(roomId) + '/board/goal', { goal: $('goalInput').value });
+      } catch (e) {
+        $('actionError').dataset.transient = '1';
+        $('actionError').textContent = e.message || 'ゴールを保存できませんでした。';
+      } finally {
+        $('saveGoal').disabled = false;
+      }
+    });
+
+    $('refreshNow').addEventListener('click', async () => {
+      try {
+        $('refreshNow').disabled = true;
+        await post('/api/public/rooms/' + encodeURIComponent(roomId) + '/board/refresh');
+      } catch (e) {
+        $('actionError').dataset.transient = '1';
+        $('actionError').textContent = e.message || '手動更新できませんでした。';
+      } finally {
+        $('refreshNow').disabled = false;
+      }
+    });
+
+    fetch('/api/public/rooms/' + encodeURIComponent(roomId) + '/board')
+      .then(res => res.ok ? res.json() : null)
+      .then(board => { if (board) render(board); })
+      .catch(() => {});
+
+    const events = new EventSource('/api/public/rooms/' + encodeURIComponent(roomId) + '/board/events');
+    events.addEventListener('board', (event) => {
+      try {
+        render(JSON.parse(event.data));
+        $('conn').textContent = 'ライブ更新中';
+        $('conn').className = 'pill ok';
+      } catch {}
+    });
+    events.onerror = () => {
+      $('conn').textContent = '再接続中';
+      $('conn').className = 'pill warn';
+    };
+  </script>
+</body>
+</html>`;
+}
+
 function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
   const safeTitle = escapeHtml(title);
   const safeId = escapeHtml(roomId);
@@ -1025,6 +1408,13 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     #controls select { background: var(--border); color: var(--fg); border: 1px solid #3a435a; border-radius: 8px; padding: 10px 12px; font-size: 0.94rem; font-weight: 600; cursor: pointer; }
     #controls select:disabled { opacity: 0.45; cursor: not-allowed; }
     .error { color: #ff8080; font-size: 0.88rem; margin-top: 8px; }
+    #boardPanel { position: fixed; right: 0; top: 56px; bottom: 64px; width: min(440px, 94vw); background: var(--bg); border-left: 1px solid var(--border); box-shadow: -14px 0 34px #0009; z-index: 20; display: flex; flex-direction: column; transform: translateX(0); transition: transform .18s ease-out; }
+    #boardPanel.closed { transform: translateX(104%); pointer-events: none; }
+    #boardPanelHeader { min-height: 42px; padding: 7px 9px; border-bottom: 1px solid var(--border); background: var(--card); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    #boardPanelHeader strong { font-size: .92rem; }
+    #boardPanelHeader a { color: var(--accent); font-size: .8rem; text-decoration: none; }
+    #boardPanelHeader button { padding: 6px 9px; font-size: .78rem; }
+    #boardFrame { flex: 1; width: 100%; border: 0; background: var(--bg); }
   </style>
 </head>
 <body>
@@ -1058,9 +1448,21 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     </select>
     <button id="bgFileBtn" class="secondary" style="display:none;">画像変更</button>
     <input id="bgFileInput" type="file" accept="image/*" style="display:none;" />
+    <button id="boardBtn" class="secondary">会話ボード</button>
     <button id="screenBtn" class="secondary">画面共有</button>
     <button id="leaveBtn" class="danger">退出</button>
   </div>
+
+  <aside id="boardPanel" class="closed" aria-hidden="true">
+    <div id="boardPanelHeader">
+      <strong>会話ボード</strong>
+      <span style="display:flex; align-items:center; gap:8px;">
+        <a id="boardOpenTab" href="/r/${safeId}/board" target="_blank" rel="noopener">別タブで開く</a>
+        <button id="closeBoardBtn" class="secondary" type="button">閉じる</button>
+      </span>
+    </div>
+    <iframe id="boardFrame" title="会話可視化ボード"></iframe>
+  </aside>
 
   <script type="module">
     import { Room, RoomEvent, Track } from 'https://cdn.jsdelivr.net/npm/livekit-client@2.13.3/dist/livekit-client.esm.mjs';
@@ -1453,6 +1855,21 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
         $('joinBtn').disabled = false;
       }
     });
+
+    let boardPanelOpen = false;
+    function setBoardPanel(open) {
+      boardPanelOpen = open;
+      const frame = $('boardFrame');
+      if (open && !frame.dataset.loaded) {
+        frame.src = '/r/' + encodeURIComponent(roomId) + '/board?embed=1';
+        frame.dataset.loaded = '1';
+      }
+      $('boardPanel').classList.toggle('closed', !open);
+      $('boardPanel').setAttribute('aria-hidden', open ? 'false' : 'true');
+      $('boardBtn').className = open ? 'active' : 'secondary';
+    }
+    $('boardBtn').addEventListener('click', () => setBoardPanel(!boardPanelOpen));
+    $('closeBoardBtn').addEventListener('click', () => setBoardPanel(false));
 
     $('micBtn').addEventListener('click', async () => {
       if (!room) return;

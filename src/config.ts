@@ -4,7 +4,7 @@ import { loadOpenAICredential, type ProviderCredential } from './openaiCredentia
 export const PROVIDER_OPTIONS = ['gemini', 'gemini-duplex', 'openai', 'openai-live'] as const;
 export type VoiceProvider = (typeof PROVIDER_OPTIONS)[number];
 
-export const BOT_MODES = ['casual', 'facilitator', 'assistant'] as const;
+export const BOT_MODES = ['casual', 'facilitator', 'assistant', 'visualizer'] as const;
 export type BotMode = (typeof BOT_MODES)[number];
 
 export const RECORDING_FORMATS = ['mp4', 'ogg'] as const;
@@ -80,6 +80,14 @@ export const MODE_PRESETS: Record<BotMode, ModePreset> = {
       '音声で聞き取りやすいように、箇条書きを長々と読み上げず要点を短く伝えてください。',
     ].join('\n'),
   },
+  visualizer: {
+    label: '会話可視化（無発話）',
+    description: '音声では応答せず、話の流れ・脱線・決定事項をライブ表示するモード',
+    systemInstruction: [
+      'あなたは会議の会話をリアルタイムに整理する可視化エージェントです。',
+      '音声では応答せず、会話の本題、トピック遷移、決定事項、未解決事項、脱線状況を簡潔な日本語で構造化してください。',
+    ].join('\n'),
+  },
 };
 
 export function buildSystemInstruction(mode: BotMode, customPrompt?: string): string {
@@ -123,6 +131,11 @@ export interface AppConfig {
   openaiCredential?: ProviderCredential;
   openaiModel: string;
   defaultOpenaiVoice: OpenAIVoice;
+  visualizerGeminiTranscriptionModel: string;
+  visualizerGeminiAnalysisModel: string;
+  visualizerOpenaiTranscriptionModel: string;
+  visualizerOpenaiAnalysisModel: string;
+  visualizerUpdateDebounceMs: number;
   allowInterruption: boolean;
   silenceDurationMs: number;
   prefixPaddingMs: number;
@@ -279,6 +292,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openaiCredential,
     openaiModel: env.OPENAI_REALTIME_MODEL?.trim() || 'gpt-realtime',
     defaultOpenaiVoice,
+    visualizerGeminiTranscriptionModel: env.VISUALIZER_GEMINI_TRANSCRIBE_MODEL?.trim() || 'gemini-2.5-flash',
+    visualizerGeminiAnalysisModel: env.VISUALIZER_GEMINI_ANALYSIS_MODEL?.trim() || 'gemini-2.5-flash',
+    visualizerOpenaiTranscriptionModel: env.VISUALIZER_OPENAI_TRANSCRIBE_MODEL?.trim() || 'gpt-4o-mini-transcribe',
+    visualizerOpenaiAnalysisModel: env.VISUALIZER_OPENAI_ANALYSIS_MODEL?.trim() || 'gpt-4.1-mini',
+    visualizerUpdateDebounceMs: parseIntEnv(env.VISUALIZER_UPDATE_DEBOUNCE_MS, 6000, 1000),
     allowInterruption: parseBoolEnv(env.ALLOW_INTERRUPTION, true),
     silenceDurationMs: parseIntEnv(env.SILENCE_DURATION_MS, 800, 100),
     prefixPaddingMs: parseIntEnv(env.PREFIX_PADDING_MS, 250, 0),

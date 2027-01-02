@@ -45,6 +45,25 @@ AI の音声では聞き取りを再開しません。
 AI の追加は `POST /api/rooms/:id/agents`、個別操作は `POST /api/rooms/:id/agents/:agentId/:action` に JSON を送ります。
 `action` は `join`・`switch`・`leave`・`remove`・`mute`・`listen`・`vision`・`say` です。
 
+### 会話可視化（無発話）モード
+
+AI のモードで「会話可視化（無発話）」を選ぶと、その AI は音声トラックを publish せず、TTS や音声応答も行いません。
+会議音声だけを話者ごとに VAD で区切って文字起こしし、本題・ゴール、時系列のトピックフロー、決定事項、論点、未解決事項、脱線インジケーターと本題へ戻る声かけ例をライブ更新します。
+可視化 AI は1室1人までで、標準 API モデル（`gemini` または `openai`）を使います。
+
+ボードは専用ページ `/r/<会議ID>/board` で開けます。
+参加者画面 `/r/<会議ID>` の「会話ボード」ボタンから開くサイドパネルにも同じボードが埋め込まれ、どちらも SSE で自動更新されます。
+会議中に本題・ゴールを編集したり、「手動更新」で構造化更新を即時実行したりできます。
+沈黙中は LLM を呼ばず、新しい発話後にデバウンスして更新します。
+
+使用モデルは環境変数で上書きできます。
+
+- `VISUALIZER_GEMINI_TRANSCRIBE_MODEL` / `VISUALIZER_GEMINI_ANALYSIS_MODEL`（既定: `gemini-2.5-flash`）
+- `VISUALIZER_OPENAI_TRANSCRIBE_MODEL`（既定: `gpt-4o-mini-transcribe`）/ `VISUALIZER_OPENAI_ANALYSIS_MODEL`（既定: `gpt-4.1-mini`）
+- `VISUALIZER_UPDATE_DEBOUNCE_MS`（既定: `6000`、最小: `1000`）
+
+OpenAI の認証は音声 AI と同じく `OPENAI_API_KEY` または OpenAI Workload Identity Federation を利用でき、WIF では文字起こし・ボード更新のたびに短期トークンを解決します。
+
 ## ローカル実行
 
 ```bash
