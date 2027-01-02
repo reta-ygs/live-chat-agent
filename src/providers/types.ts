@@ -1,4 +1,4 @@
-import type { VoiceProvider } from '../config.js';
+import type { OpenAIInterruptPreset, OpenAISemanticEagerness, VoiceProvider } from '../config.js';
 
 export type AudioSampleRate = 16000 | 24000;
 
@@ -11,6 +11,9 @@ export interface RealtimeProviderOptions {
   allowInterruption: boolean;
   silenceDurationMs: number;
   prefixPaddingMs: number;
+  openaiInterruptPreset?: OpenAIInterruptPreset;
+  openaiInterruptMs?: number;
+  openaiSemanticEagerness?: OpenAISemanticEagerness;
   onAudio: (pcm24kMono: Buffer) => void;
   onInterrupted: () => void;
   onClose?: (reason: string) => void;

@@ -3,6 +3,7 @@ import type { RealtimeProvider, RealtimeProviderOptions } from './types.js';
 
 const OPENAI_REALTIME_URL = 'wss://api.openai.com/v1/realtime';
 const CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_OPENAI_INTERRUPT_MS = 800;
 
 interface OpenAIRealtimeServerEvent {
   type?: string;
@@ -23,6 +24,8 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
   private ws: WebSocket | null = null;
   private closed = false;
   private ready = false;
+  private responseActive = false;
+  private interruptTimer?: NodeJS.Timeout;
 
   constructor(options: RealtimeProviderOptions) {
     this.options = options;
@@ -63,7 +66,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
 
       ws.on('open', () => {
         console.log(
-          `[OpenAI] Connected (model=${this.options.model}, voice=${this.options.voice}, interrupt=${this.options.allowInterruption})`,
+          `[OpenAI] Connected (model=${this.options.model}, voice=${this.options.voice}, interrupt=${this.options.allowInterruption}, preset=${this.interruptPreset()})`,
         );
         this.sendEvent({
           type: 'session.update',
@@ -77,13 +80,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
                   type: 'audio/pcm',
                   rate: this.inputSampleRate,
                 },
-                turn_detection: {
-                  type: 'server_vad',
-                  prefix_padding_ms: this.options.prefixPaddingMs,
-                  silence_duration_ms: this.options.silenceDurationMs,
-                  create_response: true,
-                  interrupt_response: this.options.allowInterruption,
-                },
+                turn_detection: this.buildTurnDetection(),
               },
               output: {
                 format: {
@@ -133,6 +130,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
       });
 
       ws.on('close', (code: number, reasonBuf: Buffer) => {
+        this.clearInterruptTimer();
         const reasonText = reasonBuf.toString() || 'none';
         const reason = `code=${code} reason=${reasonText}`;
         console.log(`[OpenAI] Realtime session closed (${reason})`);
@@ -150,19 +148,76 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
     });
   }
 
+  private interruptPreset() {
+    return this.options.openaiInterruptPreset ?? 'backchannel';
+  }
+
+  private buildTurnDetection(): Record<string, unknown> {
+    if (this.interruptPreset() === 'immediate') {
+      return {
+        type: 'server_vad',
+        prefix_padding_ms: this.options.prefixPaddingMs,
+        silence_duration_ms: this.options.silenceDurationMs,
+        create_response: true,
+        interrupt_response: this.options.allowInterruption,
+      };
+    }
+    return {
+      type: 'semantic_vad',
+      eagerness: this.options.openaiSemanticEagerness ?? 'low',
+      create_response: true,
+      interrupt_response: false,
+    };
+  }
+
+  private clearInterruptTimer(): void {
+    if (this.interruptTimer) clearTimeout(this.interruptTimer);
+    this.interruptTimer = undefined;
+  }
+
+  private scheduleSustainedInterruption(): void {
+    this.clearInterruptTimer();
+    const interruptMs = this.options.openaiInterruptMs ?? DEFAULT_OPENAI_INTERRUPT_MS;
+    this.interruptTimer = setTimeout(() => {
+      this.interruptTimer = undefined;
+      if (this.responseActive) {
+        this.sendEvent({ type: 'response.cancel' });
+      }
+      this.options.onInterrupted();
+    }, interruptMs);
+  }
+
   private handleEvent(event: OpenAIRealtimeServerEvent): void {
     switch (event.type) {
+      case 'response.created': {
+        this.responseActive = true;
+        return;
+      }
+      case 'response.done':
+      case 'response.completed':
+      case 'response.cancelled': {
+        this.responseActive = false;
+        return;
+      }
       case 'response.output_audio.delta':
       case 'response.audio.delta': {
+        this.responseActive = true;
         if (event.delta) {
           this.options.onAudio(Buffer.from(event.delta, 'base64'));
         }
         return;
       }
       case 'input_audio_buffer.speech_started': {
-        if (this.options.allowInterruption) {
+        if (!this.options.allowInterruption) return;
+        if (this.interruptPreset() === 'immediate') {
           this.options.onInterrupted();
+        } else {
+          this.scheduleSustainedInterruption();
         }
+        return;
+      }
+      case 'input_audio_buffer.speech_stopped': {
+        this.clearInterruptTimer();
         return;
       }
     }
@@ -187,6 +242,11 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
 
   sendText(text: string): void {
     if (!this.isOpen()) return;
+    this.clearInterruptTimer();
+    if (this.responseActive) {
+      this.sendEvent({ type: 'response.cancel' });
+    }
+    this.options.onInterrupted();
     this.sendEvent({
       type: 'conversation.item.create',
       item: {
@@ -202,6 +262,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
 
   close(): void {
     if (this.closed) return;
+    this.clearInterruptTimer();
     this.closed = true;
     this.ready = false;
     try {
