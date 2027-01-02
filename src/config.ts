@@ -9,7 +9,7 @@ export type OpenAIInterruptPreset = (typeof OPENAI_INTERRUPT_PRESETS)[number];
 
 export const OPENAI_INTERRUPT_PRESET_INFO: Record<OpenAIInterruptPreset, { label: string; description: string }> = {
   backchannel: {
-    label: '相槌で止めない（既定）',
+    label: '相槌で止めない',
     description: 'semantic VAD・eagerness low。発話が閾値以上続いたときだけ割り込みます。',
   },
   immediate: {

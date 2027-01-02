@@ -41,7 +41,10 @@ it('primes fragmented PCM, refills on demand and discards both queues on interru
   await vi.advanceTimersByTimeAsync(1);
   expect(source.captureFrame).toHaveBeenCalledTimes(4);
   expect(source.queuedDuration).toBe(60);
-  player.interrupt();
+  const queuedBeforeInterrupt = source.queuedDuration;
+  const discardedMs = player.interrupt();
+  expect(discardedMs).toBeGreaterThan(queuedBeforeInterrupt);
+  expect(discardedMs).toBeGreaterThan(60);
   expect(source.queuedDuration).toBe(0);
   await vi.advanceTimersByTimeAsync(150);
   expect(source.captureFrame).toHaveBeenCalledTimes(4);

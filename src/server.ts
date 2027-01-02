@@ -585,7 +585,7 @@ const ADMIN_HTML = `<!doctype html>
         .map((m) => \`<option value="\${m.id}">\${m.label} — \${m.description}</option>\`)
         .join('');
       $('openaiInterruptPreset').innerHTML = cfg.openaiInterruptPresets
-        .map((preset) => \`<option value="\${preset.id}">\${preset.label}</option>\`)
+        .map((preset) => \`<option value="\${preset.id}">\${preset.label}\${preset.id === cfg.defaultOpenaiInterruptPreset ? '（既定）' : ''}</option>\`)
         .join('');
       $('openaiInterruptPreset').value = cfg.defaultOpenaiInterruptPreset;
       $('openaiInterruptHint').textContent = '相槌で止めない: eagerness=' + cfg.openaiSemanticEagerness + '、持続発話 ' + cfg.openaiInterruptMs + 'ms で割り込みます。';

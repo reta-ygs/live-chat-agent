@@ -203,8 +203,8 @@ export class LiveKitAgentSession {
     this.playout.enqueue(pcm24kMono);
   }
 
-  interruptPlayback(): void {
-    this.playout.interrupt();
+  interruptPlayback(): number {
+    return this.playout.interrupt();
   }
 
   setListening(enabled: boolean): void {

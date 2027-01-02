@@ -36,6 +36,23 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function pcm(ms: number, amplitude = 1000): Buffer {
+  const samples = Math.round(24000 * ms / 1000);
+  const buffer = Buffer.alloc(samples * 2);
+  for (let index = 0; index < samples; index++) buffer.writeInt16LE(amplitude, index * 2);
+  return buffer;
+}
+
+function sendInput(session: OpenAIRealtimeSession, ms: number, amplitude = 1000): void {
+  for (let elapsed = 0; elapsed < ms; elapsed += 20) {
+    session.sendAudioPcm(pcm(Math.min(20, ms - elapsed), amplitude));
+  }
+}
+
+function eventsOfType(socket: MockSocket, type: string): Record<string, any>[] {
+  return socket.sent.filter(event => event.type === type);
+}
+
 function setup(overrides: Partial<RealtimeProviderOptions> = {}) {
   const onAudio = vi.fn();
   const onInterrupted = vi.fn();
@@ -81,7 +98,6 @@ it('uses semantic VAD with low eagerness and no server-side interruption by defa
 });
 
 it('keeps the immediate preset on server VAD with immediate interruption', async () => {
-  vi.useFakeTimers();
   const { socket, connected, receive, onInterrupted } = setup({ openaiInterruptPreset: 'immediate' });
   await connected;
   expect(socket.sent[0]).toMatchObject({
@@ -100,51 +116,63 @@ it('keeps the immediate preset on server VAD with immediate interruption', async
   });
   receive({ type: 'input_audio_buffer.speech_started' });
   expect(onInterrupted).toHaveBeenCalledTimes(1);
-  vi.advanceTimersByTime(2000);
   expect(socket.sent).toHaveLength(1);
 });
 
-it('does not cancel the response for a short backchannel', async () => {
+it('does not cancel or discard playback when a short voiced backchannel is closed late', async () => {
   vi.useFakeTimers();
-  const { socket, connected, receive, onInterrupted } = setup();
+  const { session, socket, connected, receive, onInterrupted } = setup();
   await connected;
   receive({ type: 'response.created' });
   receive({ type: 'input_audio_buffer.speech_started' });
-  await vi.advanceTimersByTimeAsync(700);
+  sendInput(session, 200);
+  sendInput(session, 400, 0);
+  await vi.advanceTimersByTimeAsync(900);
   receive({ type: 'input_audio_buffer.speech_stopped' });
   await vi.advanceTimersByTimeAsync(1000);
   expect(onInterrupted).not.toHaveBeenCalled();
-  expect(socket.sent).toHaveLength(1);
+  expect(eventsOfType(socket, 'response.cancel')).toHaveLength(0);
 });
 
-it('sends response.cancel only after sustained speech in the backchannel preset', async () => {
-  vi.useFakeTimers();
-  const { socket, connected, receive, onInterrupted } = setup();
+it('sends response.cancel only after voiced speech reaches the backchannel threshold', async () => {
+  const { session, socket, connected, receive, onInterrupted } = setup();
   await connected;
   receive({ type: 'response.created' });
   receive({ type: 'input_audio_buffer.speech_started' });
-  await vi.advanceTimersByTimeAsync(799);
+  sendInput(session, 780);
   expect(onInterrupted).not.toHaveBeenCalled();
-  expect(socket.sent).toHaveLength(1);
-  await vi.advanceTimersByTimeAsync(1);
+  expect(eventsOfType(socket, 'response.cancel')).toHaveLength(0);
+  sendInput(session, 20);
   expect(onInterrupted).toHaveBeenCalledTimes(1);
-  expect(socket.sent[1]).toEqual({ type: 'response.cancel' });
+  expect(eventsOfType(socket, 'response.cancel')).toEqual([{ type: 'response.cancel' }]);
   receive({ type: 'input_audio_buffer.speech_stopped' });
-  await vi.advanceTimersByTimeAsync(1000);
-  expect(socket.sent.filter(event => event.type === 'response.cancel')).toHaveLength(1);
+  sendInput(session, 800);
+  expect(eventsOfType(socket, 'response.cancel')).toHaveLength(1);
+});
+
+it('resets the sustained-speech measurement after an input gap', async () => {
+  vi.useFakeTimers();
+  const { session, connected, receive, onInterrupted } = setup();
+  await connected;
+  receive({ type: 'response.created' });
+  receive({ type: 'input_audio_buffer.speech_started' });
+  sendInput(session, 700);
+  await vi.advanceTimersByTimeAsync(200);
+  sendInput(session, 100);
+  expect(onInterrupted).not.toHaveBeenCalled();
+  sendInput(session, 700);
+  expect(onInterrupted).toHaveBeenCalledTimes(1);
 });
 
 it('honors the configured sustained-speech threshold', async () => {
-  vi.useFakeTimers();
-  const { socket, connected, receive, onInterrupted } = setup({ openaiInterruptMs: 1000 });
+  const { session, connected, receive, onInterrupted } = setup({ openaiInterruptMs: 1000 });
   await connected;
   receive({ type: 'response.created' });
   receive({ type: 'input_audio_buffer.speech_started' });
-  await vi.advanceTimersByTimeAsync(800);
+  sendInput(session, 800);
   expect(onInterrupted).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(200);
+  sendInput(session, 200);
   expect(onInterrupted).toHaveBeenCalledTimes(1);
-  expect(socket.sent[1]).toEqual({ type: 'response.cancel' });
 });
 
 it('treats a manual text instruction as an interruption before creating the response', async () => {
@@ -161,33 +189,74 @@ it('treats a manual text instruction as an interruption before creating the resp
   ]);
 });
 
-it('clears a pending sustained interruption when text manually interrupts first', async () => {
-  vi.useFakeTimers();
-  const { session, socket, connected, receive } = setup();
+it('discards late audio from an interrupted response without dropping the replacement response', async () => {
+  const { session, socket, connected, receive, onAudio } = setup();
   await connected;
-  receive({ type: 'response.created' });
+  receive({ type: 'response.created', response: { id: 'resp-old' } });
+  receive({
+    type: 'response.output_audio.delta', response_id: 'resp-old', item_id: 'item-old',
+    content_index: 0, delta: pcm(20).toString('base64'),
+  });
+  expect(onAudio).toHaveBeenCalledTimes(1);
   receive({ type: 'input_audio_buffer.speech_started' });
-  session.sendText('手動で切り替えて');
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(socket.sent.filter(event => event.type === 'response.cancel')).toHaveLength(1);
+  sendInput(session, 800);
+  expect(eventsOfType(socket, 'response.cancel')).toEqual([
+    { type: 'response.cancel', response_id: 'resp-old' },
+  ]);
+  receive({
+    type: 'response.output_audio.delta', response_id: 'resp-old', item_id: 'item-old',
+    content_index: 0, delta: pcm(20).toString('base64'),
+  });
+  expect(onAudio).toHaveBeenCalledTimes(1);
+  receive({ type: 'response.done', response: { id: 'resp-old' } });
+  receive({ type: 'response.created', response: { id: 'resp-new' } });
+  receive({
+    type: 'response.output_audio.delta', response_id: 'resp-new', item_id: 'item-new',
+    content_index: 0, delta: pcm(20).toString('base64'),
+  });
+  expect(onAudio).toHaveBeenCalledTimes(2);
+});
+
+it('truncates interrupted assistant audio at the locally played position', async () => {
+  const { session, socket, connected, receive, onInterrupted } = setup();
+  await connected;
+  receive({ type: 'response.created', response: { id: 'resp-audio' } });
+  receive({
+    type: 'response.output_audio.delta', response_id: 'resp-audio', item_id: 'item-audio',
+    content_index: 0, delta: Buffer.alloc(48000).toString('base64'),
+  });
+  onInterrupted.mockReturnValue(600);
+  session.sendText('いったん止めて');
+  expect(socket.sent.map(event => event.type)).toEqual([
+    'session.update',
+    'response.cancel',
+    'conversation.item.truncate',
+    'conversation.item.create',
+    'response.create',
+  ]);
+  expect(socket.sent[2]).toEqual({
+    type: 'conversation.item.truncate',
+    item_id: 'item-audio',
+    content_index: 0,
+    audio_end_ms: 400,
+  });
+  expect(socket.sent[1]).toEqual({ type: 'response.cancel', response_id: 'resp-audio' });
 });
 
 it('does not send response.cancel when sustained speech starts while no response is active', async () => {
-  vi.useFakeTimers();
-  const { socket, connected, receive } = setup();
+  const { session, socket, connected, receive } = setup();
   await connected;
   receive({ type: 'input_audio_buffer.speech_started' });
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(socket.sent).toHaveLength(1);
+  sendInput(session, 1000);
+  expect(eventsOfType(socket, 'response.cancel')).toHaveLength(0);
 });
 
 it('does not interrupt automatically when interruption is disabled', async () => {
-  vi.useFakeTimers();
-  const { socket, connected, receive, onInterrupted } = setup({ allowInterruption: false });
+  const { session, socket, connected, receive, onInterrupted } = setup({ allowInterruption: false });
   await connected;
   receive({ type: 'response.created' });
   receive({ type: 'input_audio_buffer.speech_started' });
-  await vi.advanceTimersByTimeAsync(2000);
+  sendInput(session, 1000);
   expect(onInterrupted).not.toHaveBeenCalled();
-  expect(socket.sent).toHaveLength(1);
+  expect(eventsOfType(socket, 'response.cancel')).toHaveLength(0);
 });

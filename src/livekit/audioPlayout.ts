@@ -90,7 +90,12 @@ export class AudioPlayout {
     }
   }
 
-  interrupt(): void {
+  interrupt(): number {
+    const pendingMs = this.frames.length * FRAME_MS +
+      this.partial.length / 2 * 1000 / OUTPUT_SAMPLE_RATE;
+    const sourceQueuedMs = this.source?.queuedDuration ?? 0;
+    const inFlightMs = this.sending ? FRAME_MS : 0;
+    const discardedMs = pendingMs + sourceQueuedMs + inFlightMs;
     clearTimeout(this.wake);
     this.wake = undefined;
     this.priming = false;
@@ -103,6 +108,7 @@ export class AudioPlayout {
       console.warn('[LiveKit] Audio queue clear failed');
     }
     this.stats.interruptions++;
+    return discardedMs;
   }
 
   private report(): void {

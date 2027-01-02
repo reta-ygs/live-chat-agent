@@ -407,9 +407,7 @@ export class RoomManager {
         onAudio: (pcm24k) => {
           agentSession?.enqueuePcm24k(pcm24k);
         },
-        onInterrupted: () => {
-          agentSession?.interruptPlayback();
-        },
+        onInterrupted: () => agentSession?.interruptPlayback(),
         onError: (err) => {
           if (
             this.rooms.get(id) === room &&

@@ -4,10 +4,19 @@ import type { RealtimeProvider, RealtimeProviderOptions } from './types.js';
 const OPENAI_REALTIME_URL = 'wss://api.openai.com/v1/realtime';
 const CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_OPENAI_INTERRUPT_MS = 800;
+const INPUT_RMS_THRESHOLD = 330;
+const INPUT_GAP_RESET_MS = 160;
+const OUTPUT_SAMPLE_RATE = 24000;
 
 interface OpenAIRealtimeServerEvent {
   type?: string;
   delta?: string;
+  response_id?: string;
+  item_id?: string;
+  content_index?: number;
+  response?: {
+    id?: string;
+  };
   error?: {
     message?: string;
     type?: string;
@@ -25,7 +34,16 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
   private closed = false;
   private ready = false;
   private responseActive = false;
-  private interruptTimer?: NodeJS.Timeout;
+  private activeResponseId?: string;
+  private playbackResponseId?: string;
+  private readonly interruptedResponseIds = new Set<string>();
+  private readonly truncatedResponseIds = new Set<string>();
+  private readonly responseAudioMs = new Map<string, number>();
+  private readonly responseItems = new Map<string, { itemId: string; contentIndex: number }>();
+  private speechActive = false;
+  private sustainedVoicedMs = 0;
+  private sustainedInterruptTriggered = false;
+  private lastInputAudioAt = 0;
 
   constructor(options: RealtimeProviderOptions) {
     this.options = options;
@@ -130,7 +148,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
       });
 
       ws.on('close', (code: number, reasonBuf: Buffer) => {
-        this.clearInterruptTimer();
+        this.resetSpeechMeasurement();
         const reasonText = reasonBuf.toString() || 'none';
         const reason = `code=${code} reason=${reasonText}`;
         console.log(`[OpenAI] Realtime session closed (${reason})`);
@@ -170,54 +188,138 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
     };
   }
 
-  private clearInterruptTimer(): void {
-    if (this.interruptTimer) clearTimeout(this.interruptTimer);
-    this.interruptTimer = undefined;
+  private resetSpeechMeasurement(): void {
+    this.speechActive = false;
+    this.sustainedVoicedMs = 0;
+    this.sustainedInterruptTriggered = false;
+    this.lastInputAudioAt = 0;
   }
 
-  private scheduleSustainedInterruption(): void {
-    this.clearInterruptTimer();
+  private responseIdOf(event: OpenAIRealtimeServerEvent): string | undefined {
+    return event.response_id ?? event.response?.id;
+  }
+
+  private measureSustainedSpeech(pcm24kMono: Buffer): void {
+    if (!this.speechActive || this.sustainedInterruptTriggered) return;
+    if (!this.options.allowInterruption || this.interruptPreset() === 'immediate') return;
+
+    const now = Date.now();
+    if (this.lastInputAudioAt !== 0 && now - this.lastInputAudioAt > INPUT_GAP_RESET_MS) {
+      this.sustainedVoicedMs = 0;
+    }
+    this.lastInputAudioAt = now;
+
+    const sampleCount = Math.floor(pcm24kMono.length / 2);
+    if (sampleCount === 0) return;
+    let energy = 0;
+    for (let offset = 0; offset < sampleCount * 2; offset += 2) {
+      const sample = pcm24kMono.readInt16LE(offset);
+      energy += sample * sample;
+    }
+    if (energy / sampleCount < INPUT_RMS_THRESHOLD ** 2) {
+      this.sustainedVoicedMs = 0;
+      return;
+    }
+
+    this.sustainedVoicedMs += sampleCount * 1000 / this.inputSampleRate;
     const interruptMs = this.options.openaiInterruptMs ?? DEFAULT_OPENAI_INTERRUPT_MS;
-    this.interruptTimer = setTimeout(() => {
-      this.interruptTimer = undefined;
-      if (this.responseActive) {
-        this.sendEvent({ type: 'response.cancel' });
-      }
-      this.options.onInterrupted();
-    }, interruptMs);
+    if (this.sustainedVoicedMs >= interruptMs) {
+      this.sustainedInterruptTriggered = true;
+      this.interruptResponse(true);
+    }
+  }
+
+  private cancelActiveResponse(): void {
+    if (!this.responseActive) return;
+    const responseId = this.activeResponseId;
+    this.sendEvent({
+      type: 'response.cancel',
+      ...(responseId ? { response_id: responseId } : {}),
+    });
+    this.responseActive = false;
+    this.activeResponseId = undefined;
+  }
+
+  private truncateResponseAudio(responseId: string | undefined, discardedMs: number): void {
+    if (!responseId || discardedMs <= 0 || this.truncatedResponseIds.has(responseId)) return;
+    const totalMs = this.responseAudioMs.get(responseId);
+    const item = this.responseItems.get(responseId);
+    if (totalMs === undefined || !item) return;
+    const audioEndMs = Math.max(0, Math.floor(totalMs - discardedMs));
+    if (audioEndMs + 1 >= totalMs) return;
+    this.truncatedResponseIds.add(responseId);
+    this.sendEvent({
+      type: 'conversation.item.truncate',
+      item_id: item.itemId,
+      content_index: item.contentIndex,
+      audio_end_ms: audioEndMs,
+    });
+  }
+
+  private interruptResponse(cancelActive: boolean): void {
+    const targetResponseId = this.activeResponseId ?? this.playbackResponseId;
+    if (targetResponseId) this.interruptedResponseIds.add(targetResponseId);
+    if (cancelActive) this.cancelActiveResponse();
+    const discardedMs = Math.max(0, Number(this.options.onInterrupted()) || 0);
+    this.truncateResponseAudio(targetResponseId, discardedMs);
   }
 
   private handleEvent(event: OpenAIRealtimeServerEvent): void {
     switch (event.type) {
       case 'response.created': {
         this.responseActive = true;
+        this.activeResponseId = this.responseIdOf(event);
         return;
       }
       case 'response.done':
       case 'response.completed':
       case 'response.cancelled': {
-        this.responseActive = false;
+        const responseId = this.responseIdOf(event);
+        if (!this.activeResponseId || !responseId || responseId === this.activeResponseId) {
+          this.responseActive = false;
+          this.activeResponseId = undefined;
+        }
         return;
       }
       case 'response.output_audio.delta':
       case 'response.audio.delta': {
+        const responseId = event.response_id ?? this.activeResponseId;
+        if (responseId && this.interruptedResponseIds.has(responseId)) return;
         this.responseActive = true;
+        if (responseId) {
+          this.activeResponseId = responseId;
+          this.playbackResponseId = responseId;
+          if (event.item_id) {
+            this.responseItems.set(responseId, {
+              itemId: event.item_id,
+              contentIndex: event.content_index ?? 0,
+            });
+          }
+        }
         if (event.delta) {
-          this.options.onAudio(Buffer.from(event.delta, 'base64'));
+          const pcm = Buffer.from(event.delta, 'base64');
+          if (responseId) {
+            const durationMs = pcm.length / 2 * 1000 / OUTPUT_SAMPLE_RATE;
+            this.responseAudioMs.set(responseId, (this.responseAudioMs.get(responseId) ?? 0) + durationMs);
+          }
+          this.options.onAudio(pcm);
         }
         return;
       }
       case 'input_audio_buffer.speech_started': {
         if (!this.options.allowInterruption) return;
         if (this.interruptPreset() === 'immediate') {
-          this.options.onInterrupted();
+          this.interruptResponse(false);
         } else {
-          this.scheduleSustainedInterruption();
+          this.speechActive = true;
+          this.sustainedVoicedMs = 0;
+          this.sustainedInterruptTriggered = false;
+          this.lastInputAudioAt = 0;
         }
         return;
       }
       case 'input_audio_buffer.speech_stopped': {
-        this.clearInterruptTimer();
+        this.resetSpeechMeasurement();
         return;
       }
     }
@@ -234,6 +336,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
 
   sendAudioPcm(pcm24kMono: Buffer): void {
     if (!this.isOpen() || pcm24kMono.length === 0) return;
+    this.measureSustainedSpeech(pcm24kMono);
     this.sendEvent({
       type: 'input_audio_buffer.append',
       audio: pcm24kMono.toString('base64'),
@@ -242,11 +345,8 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
 
   sendText(text: string): void {
     if (!this.isOpen()) return;
-    this.clearInterruptTimer();
-    if (this.responseActive) {
-      this.sendEvent({ type: 'response.cancel' });
-    }
-    this.options.onInterrupted();
+    this.resetSpeechMeasurement();
+    this.interruptResponse(true);
     this.sendEvent({
       type: 'conversation.item.create',
       item: {
@@ -262,7 +362,7 @@ export class OpenAIRealtimeSession implements RealtimeProvider {
 
   close(): void {
     if (this.closed) return;
-    this.clearInterruptTimer();
+    this.resetSpeechMeasurement();
     this.closed = true;
     this.ready = false;
     try {

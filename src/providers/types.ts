@@ -15,7 +15,7 @@ export interface RealtimeProviderOptions {
   openaiInterruptMs?: number;
   openaiSemanticEagerness?: OpenAISemanticEagerness;
   onAudio: (pcm24kMono: Buffer) => void;
-  onInterrupted: () => void;
+  onInterrupted: () => number | void;
   onClose?: (reason: string) => void;
   onError?: (error: unknown) => void;
 }
