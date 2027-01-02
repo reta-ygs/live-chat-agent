@@ -1016,6 +1016,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
     .tile.speaking { border-color: var(--ok); }
     .media { position: absolute; inset: 0; }
     .tile video { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .tile video.mirror-self-view { transform: scaleX(-1); }
     .tile-name { max-width: calc(100% - 16px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
     .media:not(:empty) + .tile-name { position: absolute; left: 8px; bottom: 8px; padding: 4px 8px; background: #000a; border-radius: 6px; font-size: 0.875rem; }
     .tile.full-frame .media { bottom: 40px; }
@@ -1317,6 +1318,26 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
       if (tile) tile.remove();
     }
 
+    function cameraFacingMode(track) {
+      const sourceFacingMode = track?.getSourceTrackSettings?.()?.facingMode;
+      if (sourceFacingMode) return sourceFacingMode;
+      const mediaTrack = track?.mediaStreamTrack || (track?.mediaStream?.getVideoTracks?.() || [])[0];
+      return mediaTrack?.getSettings?.()?.facingMode;
+    }
+
+    function shouldMirrorSelfView(track, isScreen) {
+      if (isScreen) return false;
+      const facingMode = cameraFacingMode(track);
+      return !facingMode || facingMode === 'user';
+    }
+
+    function attachLocalVideoElement(track, isScreen) {
+      const el = track.attach();
+      el.muted = true;
+      el.classList.toggle('mirror-self-view', shouldMirrorSelfView(track, isScreen));
+      return el;
+    }
+
     $('joinBtn').addEventListener('click', async () => {
       $('error').textContent = '';
       $('joinBtn').disabled = true;
@@ -1376,9 +1397,7 @@ function PUBLIC_ROOM_HTML(roomId: string, title: string): string {
             );
             const media = tile.querySelector('.media');
             media.innerHTML = '';
-            const el = pub.track.attach();
-            el.muted = true;
-            media.appendChild(el);
+            media.appendChild(attachLocalVideoElement(pub.track, isScreen));
           }
         });
         room.on(RoomEvent.LocalTrackUnpublished, (pub, participant) => {
