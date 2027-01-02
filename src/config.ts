@@ -4,6 +4,23 @@ import { loadOpenAICredential, type ProviderCredential } from './openaiCredentia
 export const PROVIDER_OPTIONS = ['gemini', 'gemini-duplex', 'openai', 'openai-live'] as const;
 export type VoiceProvider = (typeof PROVIDER_OPTIONS)[number];
 
+export const OPENAI_INTERRUPT_PRESETS = ['backchannel', 'immediate'] as const;
+export type OpenAIInterruptPreset = (typeof OPENAI_INTERRUPT_PRESETS)[number];
+
+export const OPENAI_INTERRUPT_PRESET_INFO: Record<OpenAIInterruptPreset, { label: string; description: string }> = {
+  backchannel: {
+    label: '相槌で止めない',
+    description: 'semantic VAD・eagerness low。発話が閾値以上続いたときだけ割り込みます。',
+  },
+  immediate: {
+    label: '標準（即時割り込み）',
+    description: '従来どおり server VAD の発話開始ですぐ割り込みます。',
+  },
+};
+
+export const OPENAI_SEMANTIC_EAGERNESS_OPTIONS = ['low', 'medium', 'high', 'auto'] as const;
+export type OpenAISemanticEagerness = (typeof OPENAI_SEMANTIC_EAGERNESS_OPTIONS)[number];
+
 export const BOT_MODES = ['casual', 'facilitator', 'assistant'] as const;
 export type BotMode = (typeof BOT_MODES)[number];
 
@@ -126,6 +143,9 @@ export interface AppConfig {
   allowInterruption: boolean;
   silenceDurationMs: number;
   prefixPaddingMs: number;
+  openaiInterruptPreset: OpenAIInterruptPreset;
+  openaiInterruptMs: number;
+  openaiSemanticEagerness: OpenAISemanticEagerness;
   screenVisionIntervalMs: number;
   defaultBotName: string;
   r2?: R2RecordingConfig;
@@ -137,6 +157,14 @@ export function isVoiceProvider(value: string | undefined | null): value is Voic
 
 export function isBotMode(value: string | undefined | null): value is BotMode {
   return value !== undefined && value !== null && (BOT_MODES as readonly string[]).includes(value);
+}
+
+export function isOpenAIInterruptPreset(value: string | undefined | null): value is OpenAIInterruptPreset {
+  return value !== undefined && value !== null && (OPENAI_INTERRUPT_PRESETS as readonly string[]).includes(value);
+}
+
+function isOpenAISemanticEagerness(value: string): value is OpenAISemanticEagerness {
+  return (OPENAI_SEMANTIC_EAGERNESS_OPTIONS as readonly string[]).includes(value);
 }
 
 export function isRecordingFormat(value: string | undefined | null): value is RecordingFormat {
@@ -192,9 +220,9 @@ function parseBoolEnv(value: string | undefined, defaultValue: boolean): boolean
   return defaultValue;
 }
 
-function parseIntEnv(value: string | undefined, defaultValue: number, min: number): number {
+function parseIntEnv(value: string | undefined, defaultValue: number, min: number, max = Number.POSITIVE_INFINITY): number {
   const parsed = Number.parseInt(value ?? '', 10);
-  return Number.isFinite(parsed) && parsed >= min ? parsed : defaultValue;
+  return Number.isFinite(parsed) && parsed >= min && parsed <= max ? parsed : defaultValue;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -241,6 +269,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ? (rawOpenaiVoice as OpenAIVoice)
     : 'marin';
 
+  const rawOpenaiInterruptPreset = env.OPENAI_REALTIME_INTERRUPT_PRESET?.trim().toLowerCase() || 'backchannel';
+  const openaiInterruptPreset: OpenAIInterruptPreset = isOpenAIInterruptPreset(rawOpenaiInterruptPreset)
+    ? rawOpenaiInterruptPreset
+    : 'backchannel';
+  const rawOpenaiSemanticEagerness = env.OPENAI_REALTIME_EAGERNESS?.trim().toLowerCase() || 'low';
+  const openaiSemanticEagerness: OpenAISemanticEagerness = isOpenAISemanticEagerness(rawOpenaiSemanticEagerness)
+    ? rawOpenaiSemanticEagerness
+    : 'low';
+
   const r2AccountId = env.R2_ACCOUNT_ID?.trim();
   const r2Bucket = env.R2_BUCKET?.trim();
   const r2AccessKeyId = env.R2_ACCESS_KEY_ID?.trim();
@@ -282,6 +319,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     allowInterruption: parseBoolEnv(env.ALLOW_INTERRUPTION, true),
     silenceDurationMs: parseIntEnv(env.SILENCE_DURATION_MS, 800, 100),
     prefixPaddingMs: parseIntEnv(env.PREFIX_PADDING_MS, 250, 0),
+    openaiInterruptPreset,
+    openaiInterruptMs: parseIntEnv(env.OPENAI_REALTIME_INTERRUPT_MS, 800, 200, 5000),
+    openaiSemanticEagerness,
     screenVisionIntervalMs: parseIntEnv(env.SCREEN_VISION_INTERVAL_MS, 1500, 500),
     defaultBotName: env.DEFAULT_BOT_NAME?.trim() || 'AI Agent',
     r2,

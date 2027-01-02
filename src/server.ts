@@ -2,6 +2,8 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   BOT_MODES,
+  OPENAI_INTERRUPT_PRESET_INFO,
+  OPENAI_INTERRUPT_PRESETS,
   getProviderCredential,
   getVoiceOptionsForProvider,
   MODE_PRESETS,
@@ -85,6 +87,14 @@ export function createAdminApp(
       voices: Object.fromEntries(PROVIDER_OPTIONS.map(p => [p, getVoiceOptionsForProvider(p)])),
       defaultVoices: Object.fromEntries(PROVIDER_OPTIONS.map(p => [p, resolveVoiceForProvider(p, null, config)])),
       screenVisionProviders: availableProviders.filter(supportsScreenVision),
+      defaultOpenaiInterruptPreset: config.openaiInterruptPreset,
+      openaiInterruptMs: config.openaiInterruptMs,
+      openaiSemanticEagerness: config.openaiSemanticEagerness,
+      openaiInterruptPresets: OPENAI_INTERRUPT_PRESETS.map((id) => ({
+        id,
+        label: OPENAI_INTERRUPT_PRESET_INFO[id].label,
+        description: OPENAI_INTERRUPT_PRESET_INFO[id].description,
+      })),
     });
   });
 
@@ -483,6 +493,11 @@ const ADMIN_HTML = `<!doctype html>
         <select id="mode"></select>
       </div>
     </div>
+    <div id="openaiInterruptWrap">
+      <label for="openaiInterruptPreset">OpenAI Realtime の割り込み</label>
+      <select id="openaiInterruptPreset"></select>
+      <p class="hint" id="openaiInterruptHint">短い相槌では止めず、発話が閾値以上続いたときだけ割り込む設定を既定にします。</p>
+    </div>
     <label for="customPrompt">追加プロンプト・テーマ（任意）</label>
     <textarea id="customPrompt" maxlength="12000" rows="3"></textarea>
     <label id="screenVisionLabel" class="checkbox">
@@ -541,6 +556,7 @@ const ADMIN_HTML = `<!doctype html>
       $('screenVision').disabled = !cfg.screenVisionProviders.includes(p);
       $('screenVisionLabel').hidden = $('screenVision').disabled;
       $('liveNotice').hidden = p !== 'openai-live' && p !== 'gemini-duplex';
+      $('openaiInterruptWrap').hidden = p !== 'openai';
       $('customPrompt').placeholder = $('screenVision').disabled
         ? '例: 議論の最後に決定事項をまとめてください'
         : '例: 画面共有のアーキテクチャ図を見ながら議論してください';
@@ -568,6 +584,11 @@ const ADMIN_HTML = `<!doctype html>
       $('mode').innerHTML = cfg.modes
         .map((m) => \`<option value="\${m.id}">\${m.label} — \${m.description}</option>\`)
         .join('');
+      $('openaiInterruptPreset').innerHTML = cfg.openaiInterruptPresets
+        .map((preset) => \`<option value="\${preset.id}">\${preset.label}\${preset.id === cfg.defaultOpenaiInterruptPreset ? '（既定）' : ''}</option>\`)
+        .join('');
+      $('openaiInterruptPreset').value = cfg.defaultOpenaiInterruptPreset;
+      $('openaiInterruptHint').textContent = '相槌で止めない: eagerness=' + cfg.openaiSemanticEagerness + '、持続発話 ' + cfg.openaiInterruptMs + 'ms で割り込みます。';
       $('botName').value = cfg.defaultBotName;
       populateVoices();
     }
@@ -624,9 +645,12 @@ const ADMIN_HTML = `<!doctype html>
           if (!a.connected) actions.push(button('一覧から削除', 'remove'));
         }
       }
+      const interruptLabel = a.provider === 'openai'
+        ? ' ・ ' + escapeText(cfg.openaiInterruptPresets.find(preset => preset.id === a.openaiInterruptPreset)?.label || a.openaiInterruptPreset)
+        : '';
       return \`<div class="agent">
         <strong>\${escapeText(a.botName)}</strong> <span class="badge \${a.connected ? 'ok' : ''}">\${state}</span>
-        <div class="hint">\${escapeText(a.model)} ・ \${escapeText(a.voice)} ・ \${escapeText(cfg.modes?.find(m => m.id === a.mode)?.label || a.mode)}</div>
+        <div class="hint">\${escapeText(a.model)} ・ \${escapeText(a.voice)} ・ \${escapeText(cfg.modes?.find(m => m.id === a.mode)?.label || a.mode)}\${interruptLabel}</div>
         <div class="actions">\${actions.join('')}</div>
         \${a.lastError ? '<div class="error">' + escapeText(a.lastError) + '</div>' : ''}
       </div>\`;
@@ -771,6 +795,7 @@ const ADMIN_HTML = `<!doctype html>
         provider: $('provider').value,
         voice: $('voice').value,
         mode: $('mode').value,
+        openaiInterruptPreset: $('provider').value === 'openai' ? $('openaiInterruptPreset').value : undefined,
         customPrompt: $('customPrompt').value,
         enableScreenVision: !$('screenVision').disabled && $('screenVision').checked,
         listenToAgents: $('listenToAgents').checked,
@@ -782,6 +807,7 @@ const ADMIN_HTML = `<!doctype html>
       populateVoices();
       $('botName').value = settings?.botName || cfg.defaultBotName;
       $('mode').value = settings?.mode || 'casual';
+      $('openaiInterruptPreset').value = settings?.openaiInterruptPreset || cfg.defaultOpenaiInterruptPreset;
       if (settings?.voice) $('voice').value = settings.voice;
       $('screenVision').checked = settings?.enableScreenVision === true;
       $('listenToAgents').checked = settings?.listenToAgents === true;
